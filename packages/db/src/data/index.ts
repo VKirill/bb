@@ -50,3 +50,4 @@ export * from "./vk-thread-keys.js";
 export * from "./vk-child-told-parent.js";
 export * from "./vk-launch-tuning.js";
 export * from "./vk-thread-instructions.js"; // VK EXPERIMENTAL (thread-instructions)
+export * from "./vk-hidden-projects.js"; // VK EXPERIMENTAL (hidden-projects)

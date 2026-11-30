@@ -259,4 +259,11 @@ export const vkFeatures: readonly VkFeature[] = [
     description:
       "Демон машины держит в кэше весь каталог навыков, поэтому тред стартует быстрее и без сотен повторных запросов к серверу.",
   },
+  {
+    key: "hiddenProjects",
+    kind: "always",
+    label: "Скрытые проекты плагинов",
+    description:
+      "Плагин создаёт собственный проект BB (experimental_vkHidden: true), скрытый из боковой панели, и удаляет его вместе с тредами при удалении сущности. Нужна Content Factory.",
+  },
 ];

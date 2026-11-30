@@ -63,6 +63,9 @@ export type CreateProjectSourceRequest = z.infer<
 export const createProjectRequestSchema = z.object({
   name: z.string().min(1),
   source: createLocalPathProjectSourceRequestSchema,
+  // VK EXPERIMENTAL (hidden-projects): create a hidden plugin-owned project (excluded from sidebar).
+  experimental_vkHidden: z.boolean().optional(),
+  experimental_vkOriginPluginId: z.string().min(1).optional(),
 });
 export type CreateProjectRequest = z.infer<typeof createProjectRequestSchema>;
 
@@ -140,6 +143,8 @@ export const projectListQuerySchema = z.object({
     )
     .optional(),
   includePersonal: z.enum(["true", "false"]).optional(),
+  // VK EXPERIMENTAL (hidden-projects): include hidden plugin-owned projects in list results.
+  includeHidden: z.enum(["true", "false"]).optional(),
 });
 export type ProjectListQuery = z.infer<typeof projectListQuerySchema>;
 

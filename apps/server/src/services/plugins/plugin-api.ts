@@ -390,6 +390,20 @@ function wrapSdkForPlugin(
       ...sdk.environments,
       ...createRetiredEnvironmentMembers(sdk.plugins.callRpc),
     },
+    // VK EXPERIMENTAL (hidden-projects): stamp owning pluginId on hidden projects created by plugins.
+    projects: {
+      ...sdk.projects,
+      create(args) {
+        if (args.experimental_vkHidden === true) {
+          return sdk.projects.create({
+            ...args,
+            experimental_vkOriginPluginId:
+              args.experimental_vkOriginPluginId ?? pluginId,
+          });
+        }
+        return sdk.projects.create(args);
+      },
+    },
     threads: {
       ...sdk.threads,
       async getPluginMetadata(

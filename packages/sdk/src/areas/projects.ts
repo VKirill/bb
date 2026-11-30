@@ -31,6 +31,7 @@ import { signalRequestArgs, type CreateSdkAreaArgs } from "./common.js";
 export interface ProjectListArgs {
   include?: ProjectListQuery["include"];
   includePersonal?: boolean;
+  includeHidden?: boolean; // VK EXPERIMENTAL (hidden-projects)
   signal?: AbortSignal;
 }
 
@@ -282,6 +283,9 @@ function projectListQuery(input: ProjectListArgs): ProjectListQuery {
     ...(input.includePersonal === undefined
       ? {}
       : { includePersonal: input.includePersonal ? "true" : "false" }),
+    ...(input.includeHidden === undefined
+      ? {}
+      : { includeHidden: input.includeHidden ? "true" : "false" }),
   };
 }
 

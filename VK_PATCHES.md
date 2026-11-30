@@ -1112,3 +1112,31 @@ New files: `packages/domain/src/vk-features.ts`, `apps/app/src/views/vk-features
 `apps/app/src/hooks/queries/vk-feature-enabled.ts` and tests (`packages/domain/test/vk-features.test.ts`,
 `apps/server/test/threads/vk-features-gates.test.ts`, `apps/app/src/views/vk-features-settings.test.tsx`,
 `apps/app/src/hooks/queries/vk-feature-enabled.test.ts`).
+
+## Hidden projects (`hidden-projects`)
+
+A plugin that manages its own workspaces (Content Factory) creates a hidden BB project by passing
+`experimental_vkHidden: true` to `POST /api/v1/projects` (`bb.sdk.projects.create`). The project stays a normal
+`kind: "standard"` row so `GET /projects/:id`, `DELETE /projects/:id`, `threads.*`, `skills.*`, and `<ThreadChat />`
+work unchanged, while a marker row in the existing `plugin_kv` table (`plugin_id = "__vk.hidden-projects"`,
+`key = projectId`, value `{ originPluginId, createdAt }`) hides it from `GET /api/v1/projects` (unless
+`includeHidden=true`) and `GET /api/v1/projects/sidebar-bootstrap`. Creation runs in one immediate transaction before
+notifications fire (no sidebar flicker) and returns `409 vk_hidden_project_path_conflict` if any existing project uses
+the same `(hostId, path)` (never reusing or hiding a user's visible project). `deleteProject` clears the marker row.
+
+No schema, no migration, no host-daemon protocol change.
+
+### Hook points in upstream files
+
+| File | What |
+| --- | --- |
+| `packages/db/src/data/index.ts` | export `./vk-hidden-projects.js` |
+| `packages/db/src/data/projects.ts` | `createVkHiddenProject`, `clearVkHiddenProject` in `deleteProject` |
+| `packages/server-contract/src/api/projects.ts` | optional `experimental_vkHidden` / `experimental_vkOriginPluginId` on `createProjectRequestSchema`; optional `includeHidden` on `projectListQuerySchema` |
+| `packages/sdk/src/areas/projects.ts` | `includeHidden` on `ProjectListArgs` and `projectListQuery` |
+| `apps/server/src/routes/projects.ts` | `filterVisibleVkProjects` in `listDiscoverableProjects` / `buildSidebarBootstrapResponse`; `includeHidden` query; `experimental_vkHidden` branch in `POST /projects` |
+| `apps/server/src/services/plugins/plugin-api.ts` | attribute `experimental_vkOriginPluginId` in `wrapSdkForPlugin` |
+| `packages/domain/src/vk-features.ts` | `hiddenProjects` entry in «Функции VK» |
+
+New files: `packages/db/src/data/vk-hidden-projects.ts`; tests `packages/db/test/data/vk-hidden-projects.test.ts`,
+`apps/server/test/public/vk-hidden-projects.test.ts`.
