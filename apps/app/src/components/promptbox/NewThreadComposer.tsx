@@ -3,6 +3,7 @@ import {
   readPendingAttachmentUploads,
   usePendingAttachmentUploads,
 } from "./usePendingAttachmentUploads";
+import { useVkComposerDispatch } from "@/components/plugin/vk-composer-dispatch";
 import {
   useInitialPromptDraft,
   type InitialPromptSeed,
@@ -75,6 +76,10 @@ import {
   useComposerHostSelection,
 } from "@/components/plugin/plugin-composer-host";
 import type { ComposerSubmitExtras } from "@get-bb/plugin-sdk/internal/composer-handle";
+import type {
+  ExperimentalComposerEnvironmentSelection,
+  ExperimentalComposerSelectionSnapshot,
+} from "@get-bb/plugin-sdk";
 import {
   readExecutionSelection,
   resolveComposerSelectionDeadline,
@@ -144,6 +149,10 @@ import {
 } from "@/views/root-compose-environment-selection";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { resolveRootComposeThreadEnvironment } from "@/views/root-compose-thread-environment";
+import {
+  pathFromComposerEnvironmentRequest,
+  resolveComposerEnvironmentProvenance,
+} from "./composer-environment-provenance";
 import {
   MACHINE_SERVER_ACCESS_TITLE,
   machineServerAccessBlockedReason,
@@ -239,6 +248,7 @@ export interface NewThreadComposerState {
   projectHostId: string | null;
   panelThreadId: string | null;
   selectedProviderId: string;
+  selectionSnapshot: ExperimentalComposerSelectionSnapshot;
   promptDraft: PromptDraftController;
   focusPromptBox: () => void;
   pluginComposerHost: PluginComposerHost;
@@ -1828,6 +1838,9 @@ export function NewThreadComposer({
     [projectPromptHistory],
   );
   const promptInputEmpty = usePromptDraftInputEmpty(promptDraft);
+  const vkDispatch = useVkComposerDispatch(
+    `${projectId}/${promptDraft.storageKey}`,
+  );
   const seededExecutionInputSources = useMemo(
     (): CreateExecutionInputSources => ({
       ...(seed?.providerId !== undefined
@@ -1911,6 +1924,7 @@ export function NewThreadComposer({
         ...executionInputSources,
         ...seededExecutionInputSources,
       };
+      const dispatchSubmission = vkDispatch.resolve(pluginSubmission);
       const request: NewThreadRequest = {
         projectId,
         providerId: selectedProviderId,
@@ -1928,7 +1942,9 @@ export function NewThreadComposer({
         environment: submissionEnvironment,
         input,
         ...(sendAt === undefined ? {} : { sendAt }),
-        ...(pluginSubmission === undefined ? {} : { pluginSubmission }),
+        ...(dispatchSubmission === undefined
+          ? {}
+          : { pluginSubmission: dispatchSubmission }),
       };
       await submitNewThreadRequest({
         request,
@@ -1940,6 +1956,8 @@ export function NewThreadComposer({
         setIsSubmitting,
         setAttachmentError,
       });
+      // VK EXPERIMENTAL: submitNewThreadRequest throws when onSubmit fails.
+      vkDispatch.accepted(dispatchSubmission);
     },
     [
       clearReuseEnvironment,
@@ -1960,6 +1978,7 @@ export function NewThreadComposer({
       supportsServiceTier,
       setIsSubmitting,
       setAttachmentError,
+      vkDispatch,
     ],
   );
 
@@ -2084,9 +2103,38 @@ export function NewThreadComposer({
     [applySelection],
   );
 
+  // VK EXPERIMENTAL: the new thread's place for the session policy. A section
+  // environment names its folder in the provider inputs.
+  // A provider without an inputs form (project checkout) drops the seed's
+  // inputs from the submission, so the seed is read too while it still
+  // stands (the plugin-embedded section composer passes its folder there).
+  const vkRawInputs: unknown =
+    submissionProviderInputs ??
+    (!seedOverridden &&
+    environmentSeed !== null &&
+    effectiveEnvironmentValue === environmentSeed.selectionValue
+      ? environmentSeed.providerInputs
+      : null);
+  const vkInputsPath =
+    vkRawInputs !== null &&
+    typeof vkRawInputs === "object" &&
+    !Array.isArray(vkRawInputs) &&
+    typeof (vkRawInputs as Record<string, unknown>).path === "string"
+      ? ((vkRawInputs as Record<string, unknown>).path as string)
+      : null;
+  const vkComposerPlace = useMemo(
+    () => ({
+      projectId,
+      hostId: projectHostId,
+      environmentId: reuseEnvironmentId,
+      path: vkInputsPath,
+    }),
+    [projectId, projectHostId, reuseEnvironmentId, vkInputsPath],
+  );
   const pluginComposerHost = useMemo<PluginComposerHost>(
     () => ({
       scope: { kind: "new-thread", projectId },
+      vkPlace: vkComposerPlace,
       textEffectKey: promptDraft.storageKey,
       getCurrent: promptDraft.getCurrent,
       subscribeDraft: promptDraft.subscribe,
@@ -2095,18 +2143,21 @@ export function NewThreadComposer({
       setDraft: promptDraft.setDraft,
       focus: focusPromptBox,
       sendsOnEnter: true,
+      vkSetDispatchData: vkDispatch.set,
       setSelection,
     }),
     [
       focusPromptBox,
       getSelection,
       projectId,
+      vkComposerPlace,
       promptDraft.getCurrent,
       promptDraft.setDraft,
       promptDraft.storageKey,
       promptDraft.subscribe,
       setSelection,
       subscribeSelection,
+      vkDispatch,
     ],
   );
 
@@ -2379,6 +2430,119 @@ export function NewThreadComposer({
     ],
   );
 
+  const selectionSnapshot =
+    useMemo<ExperimentalComposerSelectionSnapshot>(() => {
+      const scope = { kind: "new-thread" as const, projectId };
+      if (
+        isLoadingModels ||
+        projectId.length === 0 ||
+        selectedProviderId.length === 0 ||
+        selectedProviderMachineUnavailable ||
+        submissionEnvironment === null ||
+        selectedThreadModel.length === 0
+      ) {
+        return { status: "resolving", scope };
+      }
+      const reuseOption =
+        submissionEnvironment.type === "reuse"
+          ? reuseThreadOptions.find(
+              (option) =>
+                option.environmentId === submissionEnvironment.environmentId,
+            )
+          : undefined;
+      const hostId =
+        submissionEnvironment.type === "host"
+          ? submissionEnvironment.hostId
+          : submissionEnvironment.type === "provider" &&
+              submissionEnvironment.machine?.type === "existing"
+            ? submissionEnvironment.machine.hostId
+            : (reuseOption?.hostId ?? undefined);
+      const path =
+        pathFromComposerEnvironmentRequest(submissionEnvironment) ??
+        reuseOption?.path ??
+        undefined;
+      const environmentProvenance = resolveComposerEnvironmentProvenance({
+        projectId,
+        projectSources,
+        hostId,
+        path,
+      });
+      let environment: ExperimentalComposerEnvironmentSelection;
+      switch (submissionEnvironment.type) {
+        case "reuse":
+          environment = {
+            kind: "existing",
+            type: "reuse",
+            environmentId: submissionEnvironment.environmentId,
+            ...(hostId === undefined ? {} : { hostId }),
+            ...(path === undefined ? {} : { path }),
+          };
+          break;
+        case "host":
+          environment = {
+            kind: "existing",
+            type: "host",
+            workspaceType: submissionEnvironment.workspace.type,
+            ...(submissionEnvironment.hostId === undefined
+              ? {}
+              : { hostId: submissionEnvironment.hostId }),
+            ...(submissionEnvironment.workspace.type === "unmanaged" &&
+            submissionEnvironment.workspace.path !== null
+              ? { path: submissionEnvironment.workspace.path }
+              : {}),
+          };
+          break;
+        case "project-default":
+          environment = { kind: "existing", type: "project-default" };
+          break;
+        case "provider":
+          environment = {
+            kind: "provisioning",
+            type: "provider",
+            environmentProviderId: submissionEnvironment.environmentProviderId,
+            ...(submissionEnvironment.machine === undefined
+              ? {}
+              : {
+                  machine:
+                    submissionEnvironment.machine.type === "existing"
+                      ? {
+                          type: "existing" as const,
+                          hostId: submissionEnvironment.machine.hostId,
+                        }
+                      : {
+                          type: "new" as const,
+                          machineProviderId:
+                            submissionEnvironment.machine.machineProviderId,
+                        },
+                }),
+          };
+          break;
+      }
+      return {
+        status: "ready",
+        scope,
+        projectId,
+        providerId: selectedProviderId,
+        model: selectedThreadModel,
+        reasoningLevel,
+        ...(serviceTier === undefined ? {} : { serviceTier }),
+        environment,
+        environmentRequest: submissionEnvironment,
+        environmentProvenance,
+      };
+    }, [
+      isLoadingModels,
+      projectId,
+      reasoningLevel,
+      reuseThreadOptions,
+      projectSources,
+      selectedProviderId,
+      selectedProviderMachineUnavailable,
+      selectedThreadModel,
+      serviceTier,
+      submissionEnvironment,
+    ]);
+
   return (
     <NewThreadComposerStateRenderer
       render={children}
@@ -2396,6 +2560,7 @@ export function NewThreadComposer({
         projectHostId,
         panelThreadId,
         selectedProviderId,
+        selectionSnapshot,
         promptDraft,
         focusPromptBox,
         pluginComposerHost,

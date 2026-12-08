@@ -39,7 +39,9 @@ import {
   experimental_unansweredInteractionErrorMessage,
   experimental_unansweredInteractionWarning,
   PLUGIN_INTERACTION_MAX_TITLE_LENGTH,
+  vkFilterSkillRoot,
 } from "@get-bb/plugin-sdk/provider-bridge";
+import { readVkRuntimeSessionPolicy } from "@get-bb/plugin-sdk/provider-bridge";
 import { randomUUID } from "node:crypto";
 import { join as joinPath, resolve as resolvePath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -1137,6 +1139,15 @@ function toSessionConstructionConfig(
       permissionScope: params.permissionScope,
       plugins: params.plugins,
       sandboxEnabled: params.sandboxEnabled,
+      ...(params.vkSessionPolicy
+        ? { vkSessionPolicy: params.vkSessionPolicy }
+        : {}),
+      ...(params.vkCompiledMainAgent
+        ? { vkCompiledMainAgent: params.vkCompiledMainAgent }
+        : {}),
+      ...(params.vkLaunchTuning
+        ? { vkLaunchTuning: params.vkLaunchTuning }
+        : {}),
     },
   };
 }
@@ -1518,6 +1529,9 @@ function buildTrackedSessionOptions(
       ...toSessionConstructionConfig(params).sessionOptions,
       ...toInitialLiveSessionSettings(params),
       permissionMode: params.approvedPlanPermissionMode,
+      ...(params.dynamicTools && params.dynamicTools.length > 0
+        ? { bridgeToolNames: getAllowedToolNames(params.dynamicTools) }
+        : {}),
     },
     env,
   );
@@ -2621,6 +2635,8 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       const result: InitializeResult = {
         protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
         capabilities: {
+          experimental_vkRequiredSessionPolicy: 1,
+          experimental_vkCompiledMainAgent: 1,
           sessionRestore: true,
           threadArchive: false,
           threadRename: false,
@@ -2785,7 +2801,10 @@ function attachThreadSession(
       params.dynamicTools,
       createForwardToolCall(() => threadIdRef.current),
     );
-    sessionOptions.mcpServers = { [BB_BRIDGE_MCP_SERVER_NAME]: mcpServer };
+    sessionOptions.mcpServers = {
+      ...(sessionOptions.mcpServers ?? {}),
+      [BB_BRIDGE_MCP_SERVER_NAME]: mcpServer,
+    };
     sessionOptions.allowedTools = getAllowedToolNames(params.dynamicTools);
   }
 
@@ -2964,7 +2983,11 @@ async function toClaudeSessionParams(
       ? undefined
       : assembleSkillPlugins(
           await filterClaudeSkillRoots({
-            roots: configuredSkillRoots,
+            // VK EXPERIMENTAL: drop skills the session policy denies first.
+            roots: vkPolicySkillRoots(
+              configuredSkillRoots,
+              params.options.providerOptions,
+            ),
             cwd: params.cwd,
             pluginsRoot: requireSkillPluginsRoot(),
             claudeDir: claudeSkillsConfigDirectory(
@@ -2980,6 +3003,25 @@ async function toClaudeSessionParams(
     dynamicTools: params.dynamicTools,
     skillRoots: roots,
   });
+}
+
+/**
+ * VK EXPERIMENTAL: the skill roots for one session. Without a policy that
+ * denies BB skills these are the configured roots; with one, each root is
+ * swapped for a filtered twin without the denied skills.
+ */
+function vkPolicySkillRoots(
+  roots: readonly { id: string; path: string }[],
+  providerOptions: unknown,
+): readonly { id: string; path: string }[] {
+  const denied = readVkRuntimeSessionPolicy(providerOptions)?.bbSkillsDenied;
+  if (!denied || denied.length === 0) return roots;
+  const deniedNames = new Set(denied);
+  const cacheDir = joinPath(requireSkillPluginsRoot(), "vk-filtered");
+  return roots.map((root) => ({
+    id: root.id,
+    path: vkFilterSkillRoot({ cacheDir, deniedNames, rootPath: root.path }),
+  }));
 }
 
 async function runTurnInput(

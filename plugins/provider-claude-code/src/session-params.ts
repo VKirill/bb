@@ -1,5 +1,9 @@
 import {
+  buildShellEnvOverrides,
   jsonValueSchema,
+  readVkCompiledMainAgent,
+  readVkLaunchTuning,
+  readVkRuntimeSessionPolicy,
   removeCommandMentionsFromPromptInput,
   type DynamicTool,
   type InstructionMode,
@@ -7,7 +11,9 @@ import {
   type ReasoningLevel,
   type ServiceTier,
   type RuntimePermissionPolicy,
-  buildShellEnvOverrides,
+  type VkCompiledMainAgent,
+  type VkLaunchTuning,
+  type VkRuntimeSessionPolicy,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import {
@@ -83,6 +89,9 @@ export type ClaudeSessionExecutionOptions = RuntimePermissionPolicy & {
   memoryEnabled?: boolean | undefined;
   providerSubagentsEnabled?: boolean | undefined;
   skillRoots?: readonly ClaudeCodeSkillRoot[] | undefined;
+  vkSessionPolicy?: VkRuntimeSessionPolicy | null | undefined;
+  vkCompiledMainAgent?: VkCompiledMainAgent | null | undefined;
+  vkLaunchTuning?: VkLaunchTuning | null | undefined;
 };
 
 function resolveClaudeSessionPermissionMode(
@@ -109,6 +118,9 @@ function buildInternalSessionParams(
     name: t.name,
     description: t.description,
     inputSchema: jsonValueSchema.parse(t.inputSchema),
+    // VK EXPERIMENTAL (claude-bridge-tool-presentation): the bridge classifies bb-bridge tool calls
+    // with the presentation a plugin registered; dropping it here made every plugin tool read "Ran <name>".
+    ...(t.presentation === undefined ? {} : { presentation: t.presentation }),
   }));
   const permissionPolicy = args.options;
   const additionalWorkspaceWriteRootsParams =
@@ -147,6 +159,15 @@ function buildInternalSessionParams(
     memoryEnabled: args.options.memoryEnabled,
     providerSubagentsEnabled: args.options.providerSubagentsEnabled,
     ...(dynamicTools && dynamicTools.length > 0 ? { dynamicTools } : {}),
+    ...(args.options.vkSessionPolicy
+      ? { vkSessionPolicy: args.options.vkSessionPolicy }
+      : {}),
+    ...(args.options.vkCompiledMainAgent
+      ? { vkCompiledMainAgent: args.options.vkCompiledMainAgent }
+      : {}),
+    ...(args.options.vkLaunchTuning
+      ? { vkLaunchTuning: args.options.vkLaunchTuning }
+      : {}),
   };
 }
 
@@ -201,6 +222,11 @@ export function buildClaudeSessionParams(
     options: {
       ...args.options,
       skillRoots: args.skillRoots,
+      vkSessionPolicy: readVkRuntimeSessionPolicy(args.options.providerOptions),
+      vkCompiledMainAgent: readVkCompiledMainAgent(
+        args.options.providerOptions,
+      ),
+      vkLaunchTuning: readVkLaunchTuning(args.options.providerOptions),
       claudeCodePermissionMode: providerOptions.claudeCodePermissionMode,
       workflowsEnabled: providerOptions.workflowsEnabled ?? false,
       chromeEnabled: providerOptions.chromeEnabled ?? false,

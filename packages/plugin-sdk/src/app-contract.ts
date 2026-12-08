@@ -1993,6 +1993,30 @@ export interface PluginSidebarThreadActions {
 }
 
 /**
+ * VK EXPERIMENTAL: props of a section in a thread's info panel.
+ */
+export interface PluginVkThreadInfoSectionProps {
+  threadId: string;
+  projectId: string;
+}
+
+/**
+ * VK EXPERIMENTAL: a section a plugin adds to a thread's info panel (the
+ * panel with the project, environment, branch, commits and uncommitted
+ * files), below the uncommitted changes. The component renders for every
+ * thread whose info panel is open: return null for a thread it has nothing to
+ * say about. Feature-test `typeof app.slots.experimental_vkThreadInfoSection
+ * === "function"`.
+ */
+export interface PluginVkThreadInfoSectionRegistration {
+  /** Unique within the plugin; letters, digits, `-`, `_`. */
+  id: string;
+  /** Names the region the host wraps around the section. */
+  title: string;
+  component: ComponentType<PluginVkThreadInfoSectionProps>;
+}
+
+/**
  * Props passed to an `experimental_threadRowMetadata` component, rendered on a
  * thread's row in a thread list: bb's sidebar and any list that draws
  * {@link PluginSdkApp.experimental_ThreadRowMetadata}.
@@ -3236,6 +3260,33 @@ export interface PluginFileOpenerRegistration {
   component: ComponentType<PluginFileOpenerProps>;
 }
 
+/** VK EXPERIMENTAL: props of a plugin image editor shown inside BB's image preview. */
+export interface PluginVkImageEditorProps {
+  /** Same-origin URL of the image (blob: or a BB attachment URL); fetch() with credentials works. */
+  src: string;
+  /** File name of the image, e.g. "image-1791390626472.png". */
+  name: string;
+  /** "draft": a composer draft attachment, done() replaces it. "message": an image of a sent message, done() attaches the result to the thread's composer draft. */
+  target: "draft" | "message";
+  /** Hand the edited image back. Core uploads it and replaces/attaches, then closes the editor and the preview. Rejects with a user-safe Error message on failure (the editor stays open). */
+  done(file: File): Promise<void>;
+  /** Leave the editor without changes (back to the preview). */
+  cancel(): void;
+}
+
+/**
+ * VK EXPERIMENTAL: an image editor opened by the "Edit" button of BB's image
+ * preview (composer draft attachments and images of sent messages). The first
+ * enabled registration (plugins sorted by id) wins.
+ */
+export interface PluginVkImageEditorRegistration {
+  /** Unique within the plugin; letters, digits, `-`, `_`. */
+  id: string;
+  /** Button tooltip/label, e.g. "Edit". */
+  title: string;
+  component: ComponentType<PluginVkImageEditorProps>;
+}
+
 /**
  * Replace BB's source-code renderer everywhere it renders supplied source
  * text — the native file preview and every plugin that calls
@@ -3898,6 +3949,17 @@ export interface ExperimentalImageLightboxProps {
   onNext?(): void;
   onPrevious?(): void;
   title: string;
+  /**
+   * VK EXPERIMENTAL: the composer draft attachment being previewed. In a VK
+   * build with a registered `experimental_vkImageEditor`, the preview offers
+   * Edit and the edited copy replaces this attachment in the draft. Ignored
+   * by upstream bb.
+   */
+  experimental_vkDraftAttachment?: {
+    path: string;
+    name: string;
+    projectId?: string;
+  };
 }
 
 /** How bb draws an @-mention pill, from `experimental_describePromptMention`. */
@@ -4819,6 +4881,21 @@ export interface PluginAppSlots {
   ): void;
   fileOpener(registration: PluginFileOpenerRegistration): void;
   /**
+   * VK EXPERIMENTAL: register the image editor behind the "Edit" button of
+   * BB's image preview (see {@link PluginVkImageEditorRegistration}). Feature-test
+   * with `typeof app.slots.experimental_vkImageEditor === "function"`.
+   */
+  experimental_vkImageEditor(
+    registration: PluginVkImageEditorRegistration,
+  ): void;
+  /**
+   * VK EXPERIMENTAL: add a section to a thread's info panel, below the
+   * uncommitted changes (see {@link PluginVkThreadInfoSectionRegistration}).
+   */
+  experimental_vkThreadInfoSection(
+    registration: PluginVkThreadInfoSectionRegistration,
+  ): void;
+  /**
    * Replace BB's source-code renderer (see
    * {@link PluginSourceCodeRendererRegistration}). Experimental: see
    * docs/api_to_audit.md.
@@ -5178,6 +5255,71 @@ export interface ComposerView {
   draft: { text: string; isEmpty: boolean; attachmentCount: number };
   run: { isRunning: boolean; isSubmitting: boolean };
 }
+
+export type ExperimentalComposerSelectionSnapshot =
+  | {
+      status: "resolving";
+      scope: Extract<PluginComposerScope, { kind: "new-thread" }>;
+    }
+  | {
+      status: "ready";
+      scope: Extract<PluginComposerScope, { kind: "new-thread" }>;
+      projectId: string;
+      providerId: string;
+      model: string;
+      reasoningLevel: ReasoningLevel;
+      serviceTier?: ServiceTier;
+      environment: ExperimentalComposerEnvironmentSelection;
+      environmentRequest: CreateThreadEnvironmentArgs;
+      environmentProvenance: ExperimentalComposerEnvironmentProvenance;
+    }
+  | {
+      status: "unsupported";
+      scope: PluginComposerScope;
+      reason:
+        | "existing-thread"
+        | "queued-message"
+        | "side-chat"
+        | "native-selection-unavailable";
+  };
+
+export interface ExperimentalComposerEnvironmentProvenance {
+  /** Project selected in the native root composer. */
+  projectId: string;
+  /** The native root composer has no section selection. */
+  sectionId: null;
+  /** Present only when the chosen host and path match a project source. */
+  projectSourceId?: string;
+  /** Omitted until the composer resolves the selected execution host. */
+  hostId?: string;
+  /** Omitted until the composer resolves the selected workspace path. */
+  path?: string;
+}
+
+export type ExperimentalComposerEnvironmentSelection =
+  | {
+      kind: "existing";
+      type: "reuse";
+      environmentId: string;
+      hostId?: string;
+      path?: string;
+    }
+  | {
+      kind: "existing";
+      type: "host";
+      workspaceType: "personal" | "unmanaged" | "managed-worktree";
+      hostId?: string;
+      path?: string;
+    }
+  | { kind: "existing"; type: "project-default" }
+  | {
+      kind: "provisioning";
+      type: "provider";
+      environmentProviderId: string;
+      machine?:
+        | { type: "existing"; hostId: string }
+        | { type: "new"; machineProviderId: string };
+    };
 
 export interface ComposerRichTextSpec {
   /** Content-derived paint: match ranges receive `className`; text is never mutated. */
@@ -5589,6 +5731,20 @@ export interface PluginComposerApi {
   experimental_setSelection(
     selection: ComposerSelection,
   ): Promise<ComposerSelection>;
+  /**
+   * VK EXPERIMENTAL — attach plugin-owned data to the next ordinary new-thread
+   * Send. Null clears it. Cleared on successful send, scope change, or unmount;
+   * failed sends retain it.
+   */
+  experimental_vkSetDispatchData(data: JsonValue | null): void;
+  /**
+   * VK EXPERIMENTAL: upload files and add them to this composer's draft as
+   * attachments (images show as thumbnails, exactly like a paste or drop),
+   * then focus the composer. Resolves when they are attached; rejects with a
+   * user-safe Error message (a queued-message editor, a composer that is not
+   * on screen, an upload failure).
+   */
+  experimental_vkAttachFiles(files: File[]): Promise<void>;
 }
 
 /**
@@ -7461,4 +7617,10 @@ export interface PluginSdkApp {
   experimental_ThreadTitleText: ComponentType<ExperimentalThreadTitleTextProps>;
   /** @internal Superseded by `useComposer()`; kept for plugins built against older SDKs. */
   useComposerView(): ComposerView;
+  /**
+   * Reactive read-only native selections for the root new-thread composer.
+   * Surfaces without those native pickers return an explicit unsupported state.
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_useComposerSelection(): ExperimentalComposerSelectionSnapshot;
 }

@@ -26,6 +26,8 @@ type PluginAgentContributions = Pick<
     Pick<
       PluginService,
       | "resolveAgentConfiguration"
+      | "resolveVkSessionPolicy"
+      | "listVkContextContributions"
       | "resolveProviderEnv"
       | "resolveProviderEnvHealth"
     >
@@ -62,6 +64,19 @@ export async function resolvePluginAgentConfiguration(args: {
   return active.resolveAgentConfiguration(args);
 }
 
+/** VK EXPERIMENTAL: what each running plugin adds to agent sessions. */
+export function listPluginVkContextContributions() {
+  return contributions?.listVkContextContributions?.() ?? [];
+}
+
+/** VK EXPERIMENTAL: the session policy a plugin set for this thread, or null. */
+export async function resolvePluginVkSessionPolicy(args: {
+  required?: boolean;
+  context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
+}) {
+  return (await contributions?.resolveVkSessionPolicy?.(args)) ?? null;
+}
+
 export function listPluginInstructionContributions(): Array<{
   pluginId: string;
   provider: (ctx: { threadId: string; projectId: string }) => string | null;
@@ -72,6 +87,8 @@ export function listPluginInstructionContributions(): Array<{
 export async function resolvePluginProviderEnv(args: {
   providerId: string;
   context: ExperimentalPluginProviderEnvContext;
+  /** VK EXPERIMENTAL: plugins the session policy drops are not held to `required`. */
+  vkPluginAllowed?: (pluginId: string) => boolean;
 }): Promise<HostDaemonContributedEnvEntry[]> {
   const active = contributions;
   if (!active?.resolveProviderEnv) return [];

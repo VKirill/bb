@@ -3,6 +3,12 @@ import {
   prepareCachedQueryVariant,
 } from "../connection.js";
 import { markThreadPruningPolicyWork } from "./thread-pruning-work.js";
+import {
+  insertVkRequiredSessionPolicy,
+  readVkRequiredSessionPolicy,
+  vkSessionPolicyCeiling,
+} from "./thread-required-session-policy.js";
+import { intersectVkSessionPolicies, intersectVkPolicyFilters, vkPolicyAllows, type VkRequiredSessionPolicy } from "@bb/domain/vk-session-policy";
 import { copyProjectAttachmentOwnership } from "./project-attachments.js";
 import {
   and,
@@ -56,7 +62,14 @@ import {
 import { createThreadId } from "../ids.js";
 import { NON_TERMINAL_SESSION_STATUSES } from "./terminal-sessions.js";
 import { createOrderKeyBetween } from "./order-keys.js";
-import { insertThreadPluginMetadata } from "./thread-plugin-metadata.js";
+import {
+  insertThreadPluginMetadata,
+  insertVkCompiledMainAgentSnapshot,
+  readVkCompiledMainAgentSnapshot,
+  digestVkCompiledMainAgentSource,
+} from "./thread-plugin-metadata.js";
+import type { VkCompiledMainAgent } from "@bb/domain/vk-compiled-main-agent";
+import { assertVkThreadKeyFree, vkThreadMetadataRows } from "./vk-thread-keys.js";
 
 type ThreadWriteConnection = DbConnection | DbTransaction;
 
@@ -342,6 +355,10 @@ export interface CreateThreadInput {
   startupContext?: string;
   visibility?: ThreadVisibility;
   parentNotifications?: ThreadParentNotifications;
+  vkCompiledMainAgent?: VkCompiledMainAgent;
+  vkRequiredSessionPolicy?: VkRequiredSessionPolicy;
+  /** VK EXPERIMENTAL: one live thread per (plugin, key); see vk-thread-keys.ts. */
+  vkKey?: { pluginId: string; key: string };
 }
 
 export class InvalidLifecycleOwnerError extends Error {
@@ -362,6 +379,10 @@ export function createThread(
   const originKind = input.originKind ?? null;
   const thread = db.transaction(
     (tx) => {
+      // VK EXPERIMENTAL: the key check shares this immediate transaction with the insert.
+      if (input.vkKey !== undefined) {
+        assertVkThreadKeyFree(tx, input.vkKey.pluginId, input.vkKey.key);
+      }
       if (input.lifecycleOwnerThreadId) {
         const owner = tx
           .select({ id: threads.id })
@@ -432,17 +453,83 @@ export function createThread(
         titleFallback: createdThread.titleFallback,
         updatedAt: now,
       });
-      if (
-        input.pluginMetadata !== undefined &&
-        input.pluginMetadata !== null &&
-        Object.keys(input.pluginMetadata.metadata).length > 0
-      ) {
+      // VK EXPERIMENTAL: vkThreadMetadataRows adds the reserved key field; without a key it is the plain seed.
+      for (const row of vkThreadMetadataRows(input.pluginMetadata, input.vkKey)) {
         insertThreadPluginMetadata(tx, {
           threadId: createdThread.id,
-          pluginId: input.pluginMetadata.pluginId,
-          metadata: input.pluginMetadata.metadata,
+          pluginId: row.pluginId,
+          metadata: row.metadata,
         });
       }
+      const parentIds = [input.parentThreadId, input.sourceThreadId, input.lifecycleOwnerThreadId].filter((id): id is string => typeof id === "string");
+      const parentSnapshots = [...new Set(parentIds)].map((id) => {
+        const snapshot = readVkRequiredSessionPolicy(tx, id);
+        const agent = readVkCompiledMainAgentSnapshot(tx, id);
+        if (agent.required && snapshot === null) {
+          throw new Error("vk_required_session_policy_dropped");
+        }
+        return { agent, snapshot };
+      });
+      // VK EXPERIMENTAL: children inherit the parent's ceiling, not its whole session policy. A compiled
+      // MAIN agent's own skill/MCP selection narrows that thread's session but is a working set, not a
+      // ceiling, so a helper child with its own policy keeps it, and a child with no request gets no skill
+      // restriction from the parent's agent (vkSessionPolicyCeiling).
+      const parentCeilings = parentSnapshots.flatMap(({ agent, snapshot }) =>
+        snapshot ? [vkSessionPolicyCeiling(snapshot, agent.required ? agent.profile : null)] : [],
+      );
+      const parentAgents = parentSnapshots.flatMap(({ agent }) =>
+        agent.required ? [agent.profile] : [],
+      );
+      if (input.vkCompiledMainAgent) {
+        const { sourceHash, ...sourceBody } = input.vkCompiledMainAgent;
+        if (digestVkCompiledMainAgentSource(sourceBody) !== sourceHash) {
+          throw new Error("vk_compiled_main_agent_source_hash_mismatch");
+        }
+      }
+      let compiled = input.vkCompiledMainAgent;
+      let agentPolicy: ReturnType<typeof intersectVkSessionPolicies> | null = null;
+      if (compiled) {
+        if (input.providerId !== "claude-code") throw new Error("vk_compiled_main_agent_unsupported_provider");
+        const definitions = [compiled, ...parentAgents];
+        const allowed = definitions.flatMap((profile) => profile.tools ? [profile.tools] : []);
+        const denied = [...new Set(definitions.flatMap((profile) => profile.disallowedTools ?? []))];
+        compiled = {
+          ...compiled,
+          ...(allowed.length ? { tools: allowed[0]!.filter((name) => allowed.every((names) => vkPolicyAllows({ mode: "allow", names }, name))) } : {}),
+          ...(denied.length ? { disallowedTools: denied } : {}),
+        };
+        agentPolicy = {
+          skills: intersectVkPolicyFilters(definitions.map((profile) => profile.skills ? { mode: "allow", names: profile.skills } : undefined)),
+          mcpServers: intersectVkPolicyFilters(definitions.map((profile) => profile.mcpServers ? { mode: "allow", names: profile.mcpServers } : undefined)),
+        };
+        const effectivePolicy = intersectVkSessionPolicies([
+          ...parentCeilings,
+          ...(input.vkRequiredSessionPolicy ? [input.vkRequiredSessionPolicy.policy] : []),
+          agentPolicy,
+        ]);
+        const narrowed = {
+          ...compiled,
+          ...(compiled.skills
+            ? { skills: compiled.skills.filter((name) => vkPolicyAllows(effectivePolicy.skills, name, name.includes(":") ? name.slice(name.indexOf(":") + 1) : name)) }
+            : {}),
+          ...(compiled.mcpServers
+            ? { mcpServers: compiled.mcpServers.filter((name) => vkPolicyAllows(effectivePolicy.mcpServers, name)) }
+            : {}),
+        };
+        const { sourceHash: _sourceHash, ...sourceBody } = narrowed;
+        compiled = {
+          ...sourceBody,
+          sourceHash: digestVkCompiledMainAgentSource(sourceBody),
+        };
+        insertVkCompiledMainAgentSnapshot(tx, { threadId: createdThread.id, profile: compiled });
+      }
+      insertVkRequiredSessionPolicy(tx, {
+        threadId: createdThread.id,
+        providerId: input.providerId,
+        requested: input.vkRequiredSessionPolicy,
+        agentPolicy: agentPolicy ?? undefined,
+        parentIds,
+      });
       return createdThread;
     },
     { behavior: "immediate" },

@@ -1,8 +1,20 @@
 import {
+  readVkRequiredSessionPolicy,
+  narrowVkRequiredSessionPolicy,
+  readVkLaunchTuningForThread, // VK EXPERIMENTAL
+} from "@bb/db";
+import type { VkLaunchTuning } from "@bb/domain/vk-launch-tuning"; // VK EXPERIMENTAL
+import { assertVkRequiredPolicyProvider } from "@bb/domain/vk-session-policy";
+import {
   resolveHostEnvironment,
   mergeHostAndProviderEnvironment,
 } from "../hosts/host-environment.js";
-import { getEnvironment, getHost, getProject } from "@bb/db";
+import {
+  getEnvironment,
+  getHost,
+  getProject,
+  readVkCompiledMainAgentSnapshot,
+} from "@bb/db";
 import { PLUGIN_DYNAMIC_INSTRUCTIONS_MAX_CHARS } from "@get-bb/plugin-sdk/internal/host-policy";
 import type {
   DynamicTool,
@@ -26,7 +38,24 @@ import {
   getPluginSkillRootContributions,
   resolvePluginAgentConfiguration,
   resolvePluginProviderEnv,
+  resolvePluginVkSessionPolicy,
 } from "../plugins/plugin-agent-contributions.js";
+import type { VkRuntimeSessionPolicy } from "@bb/domain/vk-session-policy";
+import { type VkCompiledMainAgent } from "@bb/domain/vk-compiled-main-agent";
+import { pluginHookProvider } from "../plugins/plugin-hook-registry.js"; // VK EXPERIMENTAL
+import {
+  VK_THREAD_TOKEN_ENV,
+  vkThreadTokenEnvEntry,
+} from "../plugins/vk-rpc-caller.js"; // VK EXPERIMENTAL
+import {
+  buildVkRuntimeSessionPolicy,
+  vkEnvPluginAllowed,
+  vkEnvPluginId,
+  vkPluginAllowed,
+  vkProjectInstructionsAllowed,
+  vkUserInstructionsAllowed,
+  vkFilterCoreEnforcedSkillSources,
+} from "./vk-session-policy.js";
 import { resolveSkillCatalog } from "../skills/skill-catalog.js";
 import { discoverPluginSkillIds } from "../skills/injected-skills.js";
 import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL } from "./thread-environment-directory.js";
@@ -77,6 +106,11 @@ export interface ResolvedThreadRuntimeCommandConfig {
   projectId: string;
   providerId: string;
   threadStoragePath: string;
+  /** VK EXPERIMENTAL: the bridge half of the thread's session policy. */
+  vkSessionPolicy: VkRuntimeSessionPolicy | null;
+  vkCompiledMainAgent: VkCompiledMainAgent | null;
+  /** VK EXPERIMENTAL: the launch tuning the spawning plugin put into its thread metadata. */
+  vkLaunchTuning: VkLaunchTuning | null;
   workspacePath: string;
 }
 
@@ -154,6 +188,20 @@ export async function resolveThreadRuntimeCommandConfig(
   args: ResolveThreadRuntimeCommandConfigArgs,
 ): Promise<ResolvedThreadRuntimeCommandConfig> {
   markTurnTraceSpan("runtimeConfig.started");
+  const requiredPolicy = readVkRequiredSessionPolicy(deps.db, args.thread.id);
+  const vkCompiledMainAgent = readPersistedCompiledMainAgent(deps, args.thread);
+  if (vkCompiledMainAgent && requiredPolicy === null) {
+    throw new ApiError(
+      400,
+      "vk_required_session_policy_dropped",
+      "Compiled main agent is missing its required session policy",
+    );
+  }
+  if (requiredPolicy)
+    assertVkRequiredPolicyProvider(
+      args.thread.providerId,
+      requiredPolicy.policy,
+    );
   const workspacePath = requireWorkspacePath(args.environment);
   const project = getProject(deps.db, args.thread.projectId);
   if (!project) {
@@ -198,76 +246,130 @@ export async function resolveThreadRuntimeCommandConfig(
     pluginSkillRoots,
     skillTreeRegistry: deps.skillTreeRegistry,
   });
-  const conditionalConfiguration = await resolvePluginAgentConfiguration({
-    context: {
-      thread: {
-        id: args.thread.id,
-        title: args.thread.title,
-        parentThreadId: args.thread.parentThreadId,
-        sourceThreadId: args.thread.sourceThreadId,
-      },
-      project: {
-        id: project.id,
-        kind: project.kind,
-        name: project.name,
-        gitRemoteUrl: project.gitRemoteUrl,
-      },
-      environment: {
-        id: environment.id,
-        name: environment.name,
-        path: environment.path,
-        branchName: environment.branchName,
-        workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
-          environment.environmentProviderId,
-        ),
-      },
-      host: { id: host.id, name: host.name },
-      provider: {
-        id: args.thread.providerId,
-        model: args.model,
-        capabilities: {
-          supportsNativeUserQuestion:
-            deps.providerRegistry.get(args.thread.providerId)?.info.capabilities
-              .supportsNativeUserQuestion ?? false,
-        },
-      },
-      origin: {
-        kind: args.thread.originKind,
-        pluginId: args.thread.originPluginId,
+  const agentContext = {
+    thread: {
+      id: args.thread.id,
+      title: args.thread.title,
+      parentThreadId: args.thread.parentThreadId,
+      sourceThreadId: args.thread.sourceThreadId,
+    },
+    project: {
+      id: project.id,
+      kind: project.kind,
+      name: project.name,
+      gitRemoteUrl: project.gitRemoteUrl,
+    },
+    environment: {
+      id: environment.id,
+      name: environment.name,
+      path: environment.path,
+      branchName: environment.branchName,
+      workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
+        environment.environmentProviderId,
+      ),
+    },
+    host: { id: host.id, name: host.name },
+    provider: {
+      id: args.thread.providerId,
+      model: args.model,
+      capabilities: {
+        supportsNativeUserQuestion:
+          deps.providerRegistry.get(args.thread.providerId)?.info.capabilities
+            .supportsNativeUserQuestion ?? false,
       },
     },
+    origin: {
+      kind: args.thread.originKind,
+      pluginId: args.thread.originPluginId,
+    },
+  };
+  const conditionalConfiguration = await resolvePluginAgentConfiguration({
+    context: agentContext,
     skillIdsByPlugin,
   });
   markTurnTraceSpan("runtimeConfig.pluginConfig");
-  const contributedEnv = mergeHostAndProviderEnvironment(
+  // VK EXPERIMENTAL: a plugin may narrow what this session loads.
+  const vkResolved = await resolvePluginVkSessionPolicy({
+    context: agentContext,
+    required: requiredPolicy !== null,
+  });
+  const vkPolicy = requiredPolicy
+    ? narrowVkRequiredSessionPolicy(
+        deps.db,
+        args.thread.id,
+        vkResolved?.policy ?? {},
+      ).policy
+    : (vkResolved?.policy ?? null);
+  if (requiredPolicy && vkPolicy)
+    assertVkRequiredPolicyProvider(args.thread.providerId, vkPolicy);
+  const stockContributedEnv = mergeHostAndProviderEnvironment(
     await resolveHostEnvironment(deps, {
       hostId: host.id,
       projectId: project.id,
     }),
-    await resolvePluginProviderEnv({
-      providerId: args.thread.providerId,
-      context: {
-        threadId: args.thread.id,
-        projectId: project.id,
-        hostId: host.id,
-      },
-    }),
+    // VK EXPERIMENTAL: a plugin the policy drops contributes no env either,
+    // unless it started the thread (its markers and guard PATH stay).
+    (
+      await resolvePluginProviderEnv({
+        providerId: args.thread.providerId,
+        context: {
+          threadId: args.thread.id,
+          projectId: project.id,
+          hostId: host.id,
+        },
+        vkPluginAllowed: (pluginId) =>
+          vkEnvPluginAllowed(vkPolicy, pluginId, args.thread.originPluginId),
+      })
+    ).filter((entry) =>
+      vkEnvPluginAllowed(
+        vkPolicy,
+        vkEnvPluginId(entry),
+        args.thread.originPluginId,
+      ),
+    ),
   );
+  // VK EXPERIMENTAL: while a plugin declares vk.rpcCallerPolicy, the agent's shell carries
+  // a per-thread token that marks its API calls. Otherwise the env is the stock one.
+  const contributedEnv = pluginHookProvider()?.vkRpcCallerPolicyAny?.()
+    ? [
+        ...stockContributedEnv.filter(
+          (entry) => entry.name !== VK_THREAD_TOKEN_ENV,
+        ),
+        vkThreadTokenEnvEntry(deps.config.dataDir, args.thread.id),
+      ]
+    : stockContributedEnv;
   markTurnTraceSpan("runtimeConfig.env");
-  const injectedSkillSources = (
-    await resolveSkillCatalog(deps, {
-      projectSkillSources: workspaceAgentContext.projectSkillSources,
-      sharedSkillSources: workspaceAgentContext.sharedSkills.runtimeSources,
-      pluginSkillSelections: conditionalConfiguration.selectedSkillIdsByPlugin,
-    })
-  ).map((entry) => entry.runtimeSource);
+  const skillCatalog = await resolveSkillCatalog(deps, {
+    projectSkillSources: workspaceAgentContext.projectSkillSources,
+    sharedSkillSources: workspaceAgentContext.sharedSkills.runtimeSources,
+    pluginSkillSelections: conditionalConfiguration.selectedSkillIdsByPlugin,
+  });
+  const builtPolicy = buildVkRuntimeSessionPolicy(vkPolicy, skillCatalog);
+  const injectedSkillSources = vkFilterCoreEnforcedSkillSources(
+    args.thread.providerId,
+    skillCatalog.map((entry) => entry.runtimeSource),
+    builtPolicy,
+  );
+  const vkSessionPolicy = requiredPolicy
+    ? { ...builtPolicy, version: 1 as const, required: true as const }
+    : builtPolicy;
+  if (vkResolved !== null) {
+    deps.logger.info(
+      {
+        threadId: args.thread.id,
+        pluginId: vkResolved.pluginId,
+        bbSkillsDenied: vkSessionPolicy?.bbSkillsDenied?.length ?? 0,
+      },
+      "VK session policy applied",
+    );
+  }
   const dataDirAgentInstructions = readDataDirAgentInstructions(
     deps.logger,
     deps.config.dataDir,
   );
   const dynamicToolContributions = resolveDynamicTools(
     conditionalConfiguration.tools,
-  );
+  ).filter((contribution) => vkPluginAllowed(vkPolicy, contribution.pluginId));
   const dynamicTools = dynamicToolContributions.map(
     (contribution) => contribution.tool,
   );
@@ -303,6 +405,7 @@ export async function resolveThreadRuntimeCommandConfig(
     }
   }
   for (const contribution of listPluginInstructionContributions()) {
+    if (!vkPluginAllowed(vkPolicy, contribution.pluginId)) continue;
     let text = contribution.provider({
       threadId: args.thread.id,
       projectId: args.thread.projectId,
@@ -315,18 +418,22 @@ export async function resolveThreadRuntimeCommandConfig(
     );
   }
   for (const contribution of conditionalConfiguration.dynamicInstructions) {
+    if (!vkPluginAllowed(vkPolicy, contribution.pluginId)) continue;
     instructionSections.push(
       `The following dynamic instructions come from the BB plugin "${contribution.pluginId}":`,
       contribution.text,
     );
   }
-  if (dataDirAgentInstructions) {
+  if (dataDirAgentInstructions && vkUserInstructionsAllowed(vkPolicy)) {
     instructionSections.push(
       `The following user instructions come from <dataDir>/${DATA_DIR_AGENT_INSTRUCTIONS_RELATIVE_PATH}:`,
       dataDirAgentInstructions,
     );
   }
-  if (workspaceAgentContext.agentInstructions) {
+  if (
+    workspaceAgentContext.agentInstructions &&
+    vkProjectInstructionsAllowed(vkPolicy)
+  ) {
     instructionSections.push(
       `The following workspace instructions come from ${WORKSPACE_AGENT_INSTRUCTIONS_RELATIVE_PATH}:`,
       workspaceAgentContext.agentInstructions,
@@ -348,6 +455,29 @@ export async function resolveThreadRuntimeCommandConfig(
     projectId: args.thread.projectId,
     providerId: args.thread.providerId,
     threadStoragePath,
+    vkSessionPolicy,
+    vkCompiledMainAgent,
+    // VK EXPERIMENTAL: the plugin metadata key `experimental_vkLaunchTuning` (a plugin narrows how this thread is launched).
+    vkLaunchTuning: readVkLaunchTuningForThread(deps.db, args.thread.id),
     workspacePath,
   };
+}
+
+function readPersistedCompiledMainAgent(
+  deps: LoggedWorkSessionDeps,
+  thread: Thread,
+): VkCompiledMainAgent | null {
+  try {
+    const stored = readVkCompiledMainAgentSnapshot(deps.db, thread.id);
+    if (!stored.required) return null;
+    if (thread.providerId !== "claude-code")
+      throw new Error("vk_compiled_main_agent_unsupported_provider");
+    return stored.profile;
+  } catch (error) {
+    throw new ApiError(
+      400,
+      "vk_compiled_main_agent_dropped",
+      error instanceof Error ? error.message : "vk_compiled_main_agent_dropped",
+    );
+  }
 }

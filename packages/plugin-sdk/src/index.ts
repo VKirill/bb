@@ -22,6 +22,13 @@ export {
 } from "./thread-info-groups.js";
 export { experimental_threadDisplayTitle } from "./thread-display-title.js";
 export { BbHttpError as experimental_BbHttpError } from "@bb/sdk/http-error";
+export type * from "./vk-hook-policy.js";
+export type * from "./vk-rpc-caller.js"; // VK EXPERIMENTAL
+export type * from "./vk-plugin-lifecycle.js";
+export type * from "./vk-thread-keys.js";
+export type * from "./vk-thread-instructions.js"; // VK EXPERIMENTAL
+export type * from "./vk-required-session-policy-inspection.js";
+export type * from "./vk-schedule-options.js";
 export type {
   ExperimentalDesktopBrowsersArea,
   ExperimentalDesktopBrowserScope,

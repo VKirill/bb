@@ -15,6 +15,9 @@ import type {
   SessionOptionSelections,
   ThreadSessionOption,
 } from "@bb/domain";
+import { readVkRuntimeSessionPolicy } from "@bb/domain/vk-session-policy";
+import { buildAcpVkEnv, vkFilterAcpSkillRoots } from "../vk-session-policy.js";
+import { vkAcpLaunchFromOptions, vkApplyLaunchMode } from "../vk-launch-tuning.js";
 import { acpLaunchSpecSchema, type AcpLaunchSpec } from "../launch-spec.js";
 import {
   BRIDGE_INBOUND_REQUEST_METHODS,
@@ -168,6 +171,13 @@ import {
 } from "../session/thread-state.js";
 import type { AcpSessionEvent } from "../session/session-types.js";
 import {
+  vkCursorBridgeMcpInstructions,
+  vkCursorLaunchArgs,
+  vkInstallCursorBridgeMcp,
+  vkRevokeCursorBridgeMcp,
+  type VkCursorBridgeMcpInstall,
+} from "../vk-cursor-bridge-mcp.js";
+import {
   buildAgentModelCatalog,
   buildAcpNativeReasoningSupport,
   buildModelCatalogFromConfigOptions,
@@ -259,6 +269,7 @@ interface AcpThreadSession {
   sessionGrants: Set<string>;
   pendingElicitations: Map<AcpAgentRequestResponder, AbortController>;
   pendingToolCalls: Set<AbortController>;
+  cursorBridgeMcp: VkCursorBridgeMcpInstall | undefined;
   deferStartEmit: AcpDeferredStartEmitter | undefined;
   awaitingFirstPrompt: boolean;
   turnOutputCount: number;
@@ -2468,8 +2479,27 @@ function removeSession(session: AcpThreadSession): void {
   ) {
     bbThreadIdByProviderThreadId.delete(session.providerThreadId);
   }
+  void releaseCursorBridgeMcp(session);
 }
 
+async function releaseCursorBridgeMcp(
+  session: AcpThreadSession,
+): Promise<void> {
+  const bridgeMcp = session.cursorBridgeMcp;
+  session.cursorBridgeMcp = undefined;
+  if (!bridgeMcp) {
+    return;
+  }
+  try {
+    await vkRevokeCursorBridgeMcp(bridgeMcp);
+  } catch (error) {
+    process.stderr.write(
+      `acp bridge: failed to remove Cursor bb-bridge MCP for thread "${session.bbThreadId}": ${
+        error instanceof Error ? error.message : String(error)
+      }\n`,
+    );
+  }
+}
 function getSessionByProviderThreadId(
   providerThreadId: string,
 ): AcpThreadSession | undefined {
@@ -2600,9 +2630,34 @@ async function startAgentSession(
     ...params.envVars,
     ...dialectLaunchEnv(dialect.id, params.permissionMode),
   });
+  // VK EXPERIMENTAL: Cursor Grok loads MCP from mcp.json at process start.
+  // Build bb-bridge and write it before spawning cursor-agent.
+  const dynamicToolMcpServer = await buildDynamicToolMcpServer(params);
+  let cursorBridgeMcp: VkCursorBridgeMcpInstall | undefined;
+  if (dynamicToolMcpServer) {
+    cursorBridgeMcp = await vkInstallCursorBridgeMcp({
+      agentCommand: params.agent.command,
+      config: dynamicToolMcpServer,
+      env: childEnv,
+      threadId: bbThreadId,
+    });
+    if (cursorBridgeMcp) {
+      process.stderr.write(
+        `acp bridge: installed Cursor bb-bridge MCP for thread "${bbThreadId}"\n`,
+      );
+    }
+  }
+  const pendingInstructions = [
+    params.instructions,
+    dialect.id === "cursor" && (params.dynamicTools?.length ?? 0) > 0
+      ? vkCursorBridgeMcpInstructions()
+      : undefined,
+  ]
+    .filter((text): text is string => typeof text === "string" && text.length > 0)
+    .join("\n\n");
   const connection = createBridgeAgentConnection({
     command: params.agent.command,
-    args: launch.args,
+    args: vkCursorLaunchArgs(params.agent.command, launch.args),
     cwd: params.cwd,
     env: childEnv,
     recordThreadId: bbThreadId,
@@ -2656,7 +2711,8 @@ async function startAgentSession(
       permissionMode: params.permissionMode,
       workspaceWriteRoots: params.workspaceWriteRoots,
     },
-    pendingInstructions: params.instructions,
+    pendingInstructions:
+      pendingInstructions.length > 0 ? pendingInstructions : undefined,
     activePromptKind: null,
     compactionAgentMessage: "",
     compactionUpdateOutcome: undefined,
@@ -2679,6 +2735,7 @@ async function startAgentSession(
     sessionGrants: new Set(),
     pendingElicitations: new Map(),
     pendingToolCalls: new Set(),
+    cursorBridgeMcp,
     deferStartEmit: emitStartNotification,
     awaitingFirstPrompt: true,
   };
@@ -2939,11 +2996,26 @@ async function startAgentSession(
     }
     deferredEmits.length = 0;
     unrestoredThreads.delete(bbThreadId);
+    // VK EXPERIMENTAL: launch tuning asks for a mode (Cursor `ask`, Devin `ask`, ...): switch the agent to it before the first prompt.
+    if (params.vkAcpMode !== undefined) {
+      await vkApplyLaunchMode(params.vkAcpMode, {
+        options: () => session.model.snapshot().configOptions,
+        select: (optionId, value) =>
+          applySessionOptionSelections(session, { [optionId]: value }),
+        warn: (summary, details) =>
+          emitForSession(session, ACP_WARNING_METHOD, {
+            threadId: session.bbThreadId,
+            summary,
+            ...(details !== undefined ? { details } : {}),
+          }),
+      });
+    }
     return session;
   } catch (error) {
     session.stopping = true;
     session.deferStartEmit = undefined;
     await connection.kill();
+    await releaseCursorBridgeMcp(session);
     removeSession(session);
     throw withAcpSignInGuidance(error, {
       command: params.agent.command,
@@ -2983,6 +3055,7 @@ async function stopSession(
   settleInterruptedPrompt(session);
 
   await session.connection.kill();
+  await releaseCursorBridgeMcp(session);
   removeSession(session);
 }
 
@@ -3283,6 +3356,7 @@ async function releaseSession(session: AcpThreadSession): Promise<void> {
   );
   cancelPendingPermissions(session);
   await session.connection.kill();
+  await releaseCursorBridgeMcp(session);
   removeSession(session);
 }
 
@@ -3571,6 +3645,12 @@ function reconcileExecutionSettings(
       ? {
           ...(launchSpec?.env ?? {}),
           ...options.envVars,
+          // VK EXPERIMENTAL: the same policy env the session was built with.
+          ...vkSessionEnv({
+            cwd: session.construction.cwd,
+            launchCommand: session.construction.agent.command,
+            options,
+          }),
         }
       : session.construction.envVars;
   const workspaceWriteRoots =
@@ -4222,6 +4302,31 @@ function decodeAdditionalWorkspaceWriteRoots(
   );
 }
 
+/**
+ * VK EXPERIMENTAL: the child env a session policy adds for one ACP session.
+ * Start and every turn compute it the same way, so a turn never rebuilds the
+ * session without it. The registration may omit the dialect; the executable
+ * names it then.
+ */
+function vkSessionEnv(args: {
+  cwd: string;
+  launchCommand: string;
+  options: {
+    envVars?: Record<string, string> | undefined;
+    providerOptions?: Record<string, unknown> | undefined;
+  };
+}): Record<string, string> {
+  return buildAcpVkEnv({
+    cwd: args.cwd,
+    dialectId: resolveAcpDialect({
+      dialectId: decodeDialectId(args.options.providerOptions),
+      command: args.launchCommand,
+    }).id,
+    envVars: args.options.envVars,
+    policy: readVkRuntimeSessionPolicy(args.options.providerOptions),
+  });
+}
+
 function decodeDialectId(
   providerOptions: Record<string, unknown> | undefined,
 ): string | undefined {
@@ -4259,6 +4364,7 @@ async function handleRequest(
         ok: true,
         protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
         capabilities: {
+          experimental_vkRequiredSessionPolicy: 1,
           sessionRestore: false,
           threadArchive: false,
           threadRename: false,
@@ -4363,21 +4469,43 @@ async function handleRequest(
         );
         return;
       }
+      // VK EXPERIMENTAL: a session policy narrows BB skills and, for agents
+      // with a per-process switch, what the agent loads by itself.
+      const vkPolicy = readVkRuntimeSessionPolicy(
+        params.options.providerOptions,
+      );
+      const vkDialectId = decodeDialectId(params.options.providerOptions);
+      const vkEnv = vkSessionEnv({
+        cwd: params.cwd,
+        launchCommand: launchSpec.command,
+        options: params.options,
+      });
+      // VK EXPERIMENTAL: launch tuning (mode, narrowing flags and env a plugin asked for); a no-op without it.
+      const vkLaunch = vkAcpLaunchFromOptions(params.options.providerOptions);
       const sessionParams = buildAcpSessionParams({
         additionalWorkspaceWriteRoots: decodeAdditionalWorkspaceWriteRoots(
           params.options.providerOptions,
         ),
-        dialectId: decodeDialectId(params.options.providerOptions),
+        dialectId: vkDialectId,
         cwd: params.cwd,
         dynamicTools: params.dynamicTools,
         options: {
           ...params.options,
-          skillRoots: configuredSkillRoots ?? undefined,
+          ...(Object.keys(vkEnv).length > 0
+            ? { envVars: { ...(params.options.envVars ?? {}), ...vkEnv } }
+            : {}),
+          skillRoots: vkFilterAcpSkillRoots(configuredSkillRoots, vkPolicy),
         },
-        launchSpec,
+        launchSpec:
+          vkLaunch.args.length > 0
+            ? { ...launchSpec, args: [...launchSpec.args, ...vkLaunch.args] }
+            : launchSpec,
         providerLabel: launchSpec.displayName,
         threadId: params.threadId,
       });
+      if (vkLaunch.mode !== undefined) {
+        sessionParams.vkAcpMode = vkLaunch.mode;
+      }
       const session = await startAgentSession(
         request.method === "thread/resume"
           ? {

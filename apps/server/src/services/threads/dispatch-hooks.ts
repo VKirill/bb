@@ -1,4 +1,9 @@
 import { getEnvironment } from "@bb/db";
+import { resolveVkExcludedPluginIds } from "./vk-excluded-plugins.js";
+import {
+  noteVkHookFailure,
+  vkHookTimeoutMs,
+} from "../plugins/vk-hook-policy.js"; // VK EXPERIMENTAL
 import {
   QUEUED_MESSAGE_WAIT_REASON_MAX_LENGTH,
   type Environment,
@@ -441,25 +446,75 @@ export async function runMessageDispatchHookPass(
   if (hooks.length === 0) {
     return { kind: "proceed" };
   }
+  // VK EXPERIMENTAL: a plugin the place's session policy leaves out does not
+  // take part in dispatch there. Resolved before the lock, which is shared.
+  const excluded = await resolveVkExcludedPluginIds(deps.db, {
+    threadId: request.thread.id,
+    projectId: request.project.id,
+    environmentId: request.environmentId,
+    hostId: request.intendedHostId,
+    path: vkIntentPath(request.environmentIntent),
+  });
+
+  // VK EXPERIMENTAL: a plugin that is draining holds its dispatch until the new instance is live (bounded by
+  // its declared drain timeout), before the lock and before any decision box starts. No-op otherwise.
+  const drainHolds = new Map<string, number>();
+  if (provider.vkAwaitDrain !== undefined) {
+    const awaitDrain = provider.vkAwaitDrain.bind(provider);
+    await Promise.all(
+      [...new Set(hooks.map((hook) => hook.pluginId))]
+        .filter((pluginId) => !excluded.has(pluginId))
+        .map(async (pluginId) => {
+          const held = await awaitDrain(pluginId);
+          if (held !== undefined && !held.ready) {
+            drainHolds.set(pluginId, held.timeoutMs);
+          }
+        }),
+    );
+  }
 
   return withEvaluationLock(async () => {
     const context = buildHookContext(deps, request);
+    if (
+      context.experimental_submission !== null &&
+      excluded.has(context.experimental_submission.pluginId)
+    ) {
+      context.experimental_submission = null;
+    }
     const waits: MessageDispatchWaitDecision[] = [];
 
     for (const hook of hooks) {
+      if (excluded.has(hook.pluginId)) continue;
+      // VK EXPERIMENTAL: the plugin's own decision box, when it declared one.
+      const vkPolicy = provider.vkHookPolicy?.(hook.pluginId);
+      const decisionTimeoutMs = vkHookTimeoutMs(
+        vkPolicy,
+        "messageDispatch",
+        provider.decisionTimeoutMs,
+      );
       const invocation = await provider.invokeHook(
         hook,
         "message.dispatch hook",
         () =>
           decideWithinBox(
             async () => hook.handler(context),
-            provider.decisionTimeoutMs,
+            decisionTimeoutMs,
           ),
       );
       if (!invocation.ok) {
         throw messageDispatchHookFailure(hook.pluginId, invocation.error);
       }
       if (!invocation.value.ok) {
+        noteVkHookFailure({
+          hook: "messageDispatch",
+          pluginId: hook.pluginId,
+          policy: vkPolicy,
+          timeoutMs: decisionTimeoutMs,
+          error: invocation.value.error,
+          threadId: request.thread.id,
+          projectId: request.project.id,
+          drainHoldMs: drainHolds.get(hook.pluginId),
+        }); // VK EXPERIMENTAL
         throw messageDispatchHookFailure(hook.pluginId, invocation.value.error);
       }
       const parsed = messageDispatchHookDecisionSchema.safeParse(
@@ -536,4 +591,16 @@ export function dispatchExecutionSources(args: {
     serviceTier: args.serviceTier ?? null,
     permissionMode: args.permissionMode ?? null,
   };
+}
+
+/** VK EXPERIMENTAL: the workspace path a start intent names, if any. */
+function vkIntentPath(
+  intent: PluginDispatchEnvironmentIntent | null,
+): string | null {
+  const inputs = intent?.kind === "provider" ? intent.inputs : null;
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs)) {
+    const path = (inputs as Record<string, unknown>).path;
+    if (typeof path === "string" && path.length > 0) return path;
+  }
+  return null;
 }

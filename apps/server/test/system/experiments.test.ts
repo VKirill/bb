@@ -65,6 +65,7 @@ describe("experiments settings", () => {
       const put = await putExperiments(harness, { serverRoutes: true });
       expect(put.status).toBe(200);
       expect(experimentsSchema.parse(await readJson(put))).toEqual({
+        ...defaultExperiments, // VK EXPERIMENTAL: the VK switches default on
         compactExpiredCache: false,
         serverMove: true,
         performanceDiagnostics: false,

@@ -90,6 +90,82 @@ describe("SdkSession", () => {
     vi.restoreAllMocks();
   });
 
+  it("starts the selected main agent in the SDK session while retaining native settings hooks", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const nativeSettingsHook = vi.fn().mockResolvedValue({ continue: true });
+    const hooks: NonNullable<SdkSessionOptions["hooks"]> = {
+      PreToolUse: [{ hooks: [nativeSettingsHook] }],
+    };
+    const agents = {
+      "dev-orchestrator": {
+        description: "Lane Pilot development orchestrator",
+        prompt: "You are the Lane Pilot development orchestrator.",
+      },
+    };
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        agent: "dev-orchestrator",
+        agents,
+        hooks,
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          agent: "dev-orchestrator",
+          agents,
+          hooks,
+          settingSources: ["user", "project", "local"],
+        }),
+      }),
+    );
+  });
+
+  it("forwards compiled main agent id and definition and refuses a dropped agents map", () => {
+    keepSdkStreamOpen();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        agent: "seo-specialist",
+        agents: {
+          "seo-specialist": {
+            description: "Lane Pilot SEO specialist",
+            prompt: "You are the Lane Pilot SEO specialist.",
+          },
+        },
+      },
+      vi.fn(),
+      vi.fn(),
+    );
+    session.start();
+    const options = getLatestQueryCall().options;
+    expect(options.agent).toBe("seo-specialist");
+    expect(options.agents?.["seo-specialist"]).toEqual({
+      description: "Lane Pilot SEO specialist",
+      prompt: "You are the Lane Pilot SEO specialist.",
+    });
+    expect(options.agents?.["seo-specialist"]).not.toHaveProperty("model");
+    expect(options.agents?.["seo-specialist"]).not.toHaveProperty(
+      "permissionMode",
+    );
+    session.stop();
+
+    const dropped = new SdkSession(
+      { ...defaultOptions, agent: "seo-specialist" },
+      vi.fn(),
+      vi.fn(),
+    );
+    expect(() => dropped.start()).toThrow(/vk_compiled_main_agent_dropped/);
+    expect(queryMock.mock.calls.length).toBe(1);
+  });
+
   it("rejects queued input when the SDK input stream closes before consumption", async () => {
     const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
     const consumed = session.pushInput("hello");

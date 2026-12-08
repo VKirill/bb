@@ -9,7 +9,28 @@ import {
   pluginPackageJsonSchema,
   type UiCodeThemeDeclaration,
 } from "@bb/domain";
+import {
+  vkScheduleManifestField,
+  type VkScheduleManifest,
+} from "./vk-schedule-options.js";
 import { resolvePluginCodeThemePath } from "../system/code-themes.js";
+import type { ExperimentalVkHookPolicy } from "@get-bb/plugin-sdk"; // VK EXPERIMENTAL
+import { readVkHookPolicyManifest } from "./vk-hook-policy.js"; // VK EXPERIMENTAL
+import { readVkRpcCallerManifest } from "./vk-rpc-caller.js"; // VK EXPERIMENTAL
+
+function readVkDirectoryMoveManifest(
+  value: unknown,
+): { vkDirectoryMove: true } | Record<string, never> {
+  return typeof value === "object" &&
+    value !== null &&
+    (value as { directoryMove?: unknown }).directoryMove === true
+    ? { vkDirectoryMove: true }
+    : {};
+}
+import {
+  parseVkLifecycleDrain,
+  type VkLifecycleDrainDeclaration,
+} from "./vk-plugin-drain.js";
 import {
   readPluginPackageJsonFile,
   resolveManifestAssetFile,
@@ -51,6 +72,17 @@ export interface PluginManifest {
   skillsRootPaths: string[];
   skillNames: string[];
   rootDir: string;
+  /** VK EXPERIMENTAL: package.json top-level `vk.schedules`. */
+  vkSchedules?: VkScheduleManifest;
+  /** VK EXPERIMENTAL: package.json `vk.lifecycle.drain`, see vk-plugin-drain.ts. */
+  vkLifecycleDrain?: VkLifecycleDrainDeclaration;
+  /** VK EXPERIMENTAL: problems found in the package.json `vk` field; logged by the loader, never fatal. */
+  vkLifecycleDrainWarnings?: string[];
+  /** VK EXPERIMENTAL: the package.json `vk` key (only `hookPolicy` is read here). */
+  vk?: { hookPolicy?: ExperimentalVkHookPolicy };
+  /** VK EXPERIMENTAL: package.json `vk.rpcCallerPolicy: true`, see vk-rpc-caller.ts. */
+  vkRpcCallerPolicy?: true;
+  vkDirectoryMove?: true;
 }
 
 async function readSkillNames(rootPaths: string[]): Promise<string[]> {
@@ -216,6 +248,11 @@ export async function readPluginManifest(
       }
     }
   }
+  const vkLifecycleDrainWarnings: string[] = [];
+  const vkLifecycleDrain = parseVkLifecycleDrain(
+    (parsed.data as { vk?: unknown }).vk,
+    (message) => vkLifecycleDrainWarnings.push(message),
+  );
   return {
     id: derivePluginId(packageName),
     packageName,
@@ -244,5 +281,13 @@ export async function readPluginManifest(
     skillsRootPaths,
     skillNames: await readSkillNames(skillsRootPaths),
     rootDir,
+    ...vkScheduleManifestField(parsed.data), // VK EXPERIMENTAL
+    ...(vkLifecycleDrain === undefined ? {} : { vkLifecycleDrain }),
+    ...(vkLifecycleDrainWarnings.length === 0
+      ? {}
+      : { vkLifecycleDrainWarnings }),
+    ...readVkHookPolicyManifest(parsed.data.vk), // VK EXPERIMENTAL
+    ...readVkRpcCallerManifest(parsed.data.vk), // VK EXPERIMENTAL
+    ...readVkDirectoryMoveManifest(parsed.data.vk), // VK EXPERIMENTAL
   };
 }

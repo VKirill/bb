@@ -64,6 +64,9 @@ import {
   threadsQueryKey,
 } from "./query-keys";
 import { ARCHIVED_THREADS_PAGE_SIZE } from "./archived-threads-page-size";
+// VK EXPERIMENTAL: mention-recency
+import { vkFeatureEnabledInCache } from "./vk-feature-enabled";
+import { vkSortMentionCandidatesByRecency } from "./vk-mention-recency";
 import { ingestThreadDetailBootstrap } from "../cache-owners/thread-detail-cache-owner";
 import {
   applyFetchedThreadTimeline,
@@ -271,7 +274,13 @@ function getThreadMentionCandidatePlaceholder({
     }
   }
 
-  const candidates = Array.from(candidatesById.values()).slice(0, limit);
+  // VK EXPERIMENTAL: mention-recency
+  const allCandidates = Array.from(candidatesById.values());
+  const candidates = (
+    vkFeatureEnabledInCache(queryClient, "vkMentionRecency")
+      ? vkSortMentionCandidatesByRecency(allCandidates)
+      : allCandidates
+  ).slice(0, limit);
   return candidates.length > 0 ? candidates : undefined;
 }
 

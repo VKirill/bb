@@ -60,6 +60,7 @@ import {
 } from "@/lib/composer-editor-registry";
 import {
   PluginComposerHostProvider,
+  PluginComposerViewProvider,
   PluginComposerHostScopeProvider,
   type PluginComposerHost,
   useComposerHostDraftNotifier,
@@ -72,6 +73,7 @@ import {
   useComposer,
   useComposers,
   useComposerView,
+  experimental_useComposerSelection as useComposerSelection,
 } from "@/lib/plugin-sdk-hooks";
 import { subscribeComposerFocusRequests } from "@/lib/composer-focus-requests";
 import { getComposerTextEffects } from "@/lib/composer-text-effects";
@@ -246,6 +248,43 @@ function NewThreadDraftSeeder() {
     </button>
   );
 }
+
+describe("experimental_useComposerSelection", () => {
+  it("does not expose native new-thread selections in an existing thread surface", () => {
+    function Probe() {
+      const selection = useComposerSelection();
+      return (
+        <output data-testid="selection">{JSON.stringify(selection)}</output>
+      );
+    }
+    // 0.50: the provider takes the static view and a draft source.
+    const threadView: Omit<ComposerView, "draft"> = {
+      scope: { kind: "thread", threadId: "thr_existing" },
+      layout: "expanded",
+      run: { isRunning: false, isSubmitting: false },
+    };
+    const currentDraft = { text: "draft", mentions: [], attachments: [] };
+    const threadDraft = {
+      getCurrent: () => currentDraft,
+      subscribeDraft: () => () => {},
+    };
+    const view = render(
+      <MemoryRouter>
+        <PluginComposerViewProvider view={threadView} draft={threadDraft}>
+          <Probe />
+        </PluginComposerViewProvider>
+      </MemoryRouter>,
+    );
+    expect(
+      JSON.parse(screen.getByTestId("selection").textContent ?? "{}"),
+    ).toEqual({
+      status: "unsupported",
+      scope: { kind: "thread", threadId: "thr_existing" },
+      reason: "existing-thread",
+    });
+    view.unmount();
+  });
+});
 
 describe("useComposer", () => {
   beforeEach(() => {

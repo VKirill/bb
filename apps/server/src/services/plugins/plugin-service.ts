@@ -3,12 +3,13 @@ import {
   forgetPluginRecommendation,
 } from "./plugin-use-telemetry.js";
 import { rpcResponseTags } from "@get-bb/plugin-sdk/internal/rpc-tags";
+import { intersectVkSessionPolicies } from "@bb/domain/vk-session-policy";
 import type {
   PluginRpcDiscoveryQuery,
   PublishedPluginRpcMethod,
 } from "@bb/server-contract";
 import type Database from "better-sqlite3";
-import { watch } from "node:fs";
+import { existsSync, readdirSync, watch } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -28,6 +29,12 @@ import {
   type ToolCallResponse,
 } from "@bb/domain";
 import {
+  VK_REQUIRED_PLUGIN_IDS,
+  vkSessionPolicySchema,
+  type VkContextContribution,
+  type VkSessionPolicy,
+} from "@bb/domain/vk-session-policy";
+import {
   type ExperimentalPluginWebSocketContext,
   type ExperimentalPluginWebSocketHandlers,
   type PluginCliExecutionResult,
@@ -35,6 +42,7 @@ import {
   type ExperimentalPluginProviderEnvHealthContext,
   type PluginRpcError,
   type ExperimentalPluginRpcCaller,
+  type ExperimentalVkRpcCaller, // VK EXPERIMENTAL
 } from "@get-bb/plugin-sdk";
 import {
   enforcePluginCliOutputLimit,
@@ -172,9 +180,20 @@ import {
   type RegisterInstalledArgs,
 } from "./managed-plugin-artifacts.js";
 import {
+  handleVkEnvFailure,
+  noteVkHookFailure,
+  vkHookTimeoutMs,
+} from "./vk-hook-policy.js"; // VK EXPERIMENTAL
+import { VK_UNKNOWN_CALLER } from "./vk-rpc-caller.js"; // VK EXPERIMENTAL
+import { vkLastCompletedTurn } from "./vk-idle-payload.js"; // VK EXPERIMENTAL
+import {
   DEFAULT_PLUGIN_HOOK_TIMEOUT_MS,
   type PluginHookProvider,
 } from "./plugin-hook-registry.js";
+import {
+  VK_DIRECTORY_MOVE_RPC_METHOD,
+  type VkDirectoryMoveInput,
+} from "./vk-directory-move.js";
 import type { PluginEnvironmentProviderBridge } from "./plugin-environment-provider-registry.js";
 import { createPluginRegistration } from "./plugin-registration.js";
 import {
@@ -464,6 +483,8 @@ export interface PluginService {
     input: unknown,
     caller: ExperimentalPluginRpcCaller,
     signal: AbortSignal | null,
+    /** VK EXPERIMENTAL: handed to the handler only when the plugin declares `vk.rpcCallerPolicy`. */
+    vkCaller?: ExperimentalVkRpcCaller,
   ): Promise<
     { ok: true; result: JsonValue } | { ok: false; error: PluginRpcError }
   >;
@@ -483,9 +504,18 @@ export interface PluginService {
     context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
     skillIdsByPlugin: ReadonlyMap<string, readonly string[]>;
   }): Promise<PluginResolvedAgentConfiguration>;
+  /** VK EXPERIMENTAL: what each running plugin adds to agent sessions. */
+  listVkContextContributions(): VkContextContribution[];
+  /** VK EXPERIMENTAL: the first non-null session policy, or null. */
+  resolveVkSessionPolicy(args: {
+    required?: boolean;
+    context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
+  }): Promise<{ pluginId: string; policy: VkSessionPolicy } | null>;
   resolveProviderEnv(args: {
     providerId: string;
     context: ExperimentalPluginProviderEnvContext;
+    /** VK EXPERIMENTAL: plugins the session policy drops are not held to `required`. */
+    vkPluginAllowed?: (pluginId: string) => boolean;
   }): Promise<PluginResolvedProviderEnv>;
   resolveProviderEnvHealth(args: {
     providerId: string;
@@ -525,6 +555,8 @@ export interface PluginService {
 const DEFAULT_MENTION_SEARCH_TIMEOUT_MS = 2_000;
 const DEFAULT_MENTION_RESOLVE_TIMEOUT_MS = 10_000;
 const DEFAULT_PROVIDER_ENV_RESOLVE_TIMEOUT_MS = 5_000;
+/** VK EXPERIMENTAL: a session policy sits on the thread-start path. */
+const VK_SESSION_POLICY_TIMEOUT_MS = 2_000;
 const DEFAULT_STABILIZATION_WINDOW_MS = 30_000;
 const DEFAULT_ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const SCHEDULE_SWEEP_BATCH_SIZE = 100;
@@ -748,6 +780,10 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     loadAll,
     loaded,
     loadOne,
+    runLifecycle,
+    lifecyclePluginIds,
+    vkScheduleRunner,
+    vkDrainGate,
     brandingAssets,
     safeModeActivationRefusal,
     setDevBuildProblem,
@@ -772,6 +808,71 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     machineEnrollments: deps.machineEnrollments ?? null,
     settingsChanged: notifyPluginsChanged,
   });
+
+  function vkDirectoryMoveCapability() {
+    const owner = [...loaded.values()].find(
+      (plugin) => plugin.manifest.vkDirectoryMove === true,
+    );
+    if (owner === undefined) return { kind: "absent" as const };
+    if (!owner.handle.rpcHandlers.has(VK_DIRECTORY_MOVE_RPC_METHOD)) {
+      return {
+        kind: "unavailable" as const,
+        pluginId: owner.pluginId,
+        reason: `plugin "${owner.pluginId}" declared directory move ownership but did not register ${VK_DIRECTORY_MOVE_RPC_METHOD}`,
+      };
+    }
+    return { kind: "available" as const, pluginId: owner.pluginId };
+  }
+
+  async function invokeVkDirectoryMove(
+    input: VkDirectoryMoveInput,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+    const capability = vkDirectoryMoveCapability();
+    if (capability.kind !== "available") {
+      return {
+        ok: false,
+        error:
+          capability.kind === "absent"
+            ? "directory move plugin hook is unavailable"
+            : capability.reason,
+      };
+    }
+    const owner = loaded.get(capability.pluginId);
+    const handler = owner?.handle.rpcHandlers.get(VK_DIRECTORY_MOVE_RPC_METHOD);
+    if (owner === undefined || handler === undefined) {
+      return { ok: false, error: "directory move plugin hook is unavailable" };
+    }
+    const outcome = await invokeWrapped(
+      owner,
+      `rpc ${VK_DIRECTORY_MOVE_RPC_METHOD}`,
+      async (invocationSignal) => {
+        const parsedInput = await validateRpcValue(
+          handler.inputSchema,
+          input,
+          "input",
+          throwRpcBoundaryError,
+        );
+        const result = await handler.handler(parsedInput, {
+          experimental_caller: { kind: "client" },
+          experimental_signal: invocationSignal,
+          ...(owner.manifest.vkRpcCallerPolicy
+            ? { experimental_vkCaller: VK_UNKNOWN_CALLER }
+            : {}),
+        });
+        const parsedOutput = await validateRpcValue(
+          handler.outputSchema,
+          result,
+          "output",
+          throwRpcBoundaryError,
+        );
+        return normalizeRpcJsonResult(parsedOutput, throwRpcBoundaryError);
+      },
+      signal,
+    );
+    if (outcome.ok) return outcome;
+    return { ok: false, error: outcome.error };
+  }
 
   let managedValidateInstallDir!: (
     args: RegisterInstalledArgs,
@@ -1514,6 +1615,8 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         emitThreadEvent("thread.idle", () => ({
           thread: buildThreadDto(thread),
           lastAssistantText: getLatestTurnFinalOutput(deps.db, thread.id),
+          // VK EXPERIMENTAL
+          experimental_vkLastTurn: vkLastCompletedTurn(deps.db, thread.id),
         }));
         emitThreadEvent("experimental_thread.settled", () => ({
           outcome: "completed",
@@ -1605,6 +1708,20 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       invokeHook: invokeOwned,
       decisionTimeoutMs: DEFAULT_PLUGIN_HOOK_TIMEOUT_MS,
       isLoadingPlugins: () => loadPassActive,
+      vkHookPolicy: (pluginId) => loaded.get(pluginId)?.manifest.vk?.hookPolicy, // VK EXPERIMENTAL
+      vkRpcCallerPolicyAny: () =>
+        [...loaded.values()].some(
+          (plugin) => plugin.manifest.vkRpcCallerPolicy,
+        ), // VK EXPERIMENTAL
+      // VK EXPERIMENTAL: dispatch waits here, before its decision box starts, while the plugin drains.
+      vkAwaitDrain: async (pluginId) => {
+        if (!vkDrainGate.isDraining(pluginId)) return undefined;
+        const timeoutMs =
+          loaded.get(pluginId)?.manifest.vkLifecycleDrain?.timeoutMs ?? 0;
+        return { ready: await vkDrainGate.waitForEnd(pluginId), timeoutMs };
+      },
+      vkDirectoryMoveCapability,
+      invokeVkDirectoryMove,
     },
 
     environmentProviders: {
@@ -1879,7 +1996,10 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       return withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
         const row = getInstalledPlugin(deps.db, id);
         const providerIds = row ? pluginProviderIds(row) : new Set<string>();
-        await withLifecycleLock(id, () => disposeOne(id));
+        await withLifecycleLock(id, async () => {
+          if (row) await runLifecycle(row, "remove");
+          await disposeOne(id);
+        });
         statuses.delete(id);
         handlerStats.delete(id);
         registrationProblems.delete(id);
@@ -1942,6 +2062,13 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           pluginId: string,
           nextEnabled: boolean,
         ): Promise<{ problem: string | null } | null> => {
+          // VK EXPERIMENTAL: run the plugin's disable lifecycle before it unloads.
+          const before = getInstalledPlugin(deps.db, pluginId);
+          if (!nextEnabled && before?.enabled) {
+            await withLifecycleLock(pluginId, () =>
+              runLifecycle(before, "disable"),
+            );
+          }
           const plugin = loaded.get(pluginId);
           if (!nextEnabled && plugin !== undefined) {
             setDisabledPluginProviderCatalog(
@@ -1959,7 +2086,9 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           if (nextEnabled) {
             const row = getInstalledPlugin(deps.db, pluginId);
             if (row) {
-              problem = await withLifecycleLock(pluginId, () => loadOne(row));
+              problem = await withLifecycleLock(pluginId, () =>
+                loadOne(row, { startReason: "enable" }),
+              );
             }
           } else {
             await withLifecycleLock(pluginId, async () => {
@@ -2106,7 +2235,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
 
     listHostArtifactGenerations() {
       return [...hostArtifacts.entries()]
-        .filter(([id]) => loaded.has(id))
+        .filter(([id]) => loaded.has(id) || lifecyclePluginIds.has(id))
         .map(([pluginId, artifact]) => ({
           pluginId,
           generation: artifact.generation,
@@ -2347,7 +2476,15 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       );
     },
 
-    async invokeRpcHandler(owner, method, handler, input, caller, signal) {
+    async invokeRpcHandler(
+      owner,
+      method,
+      handler,
+      input,
+      caller,
+      signal,
+      vkCaller,
+    ) {
       const outcome = await invokeWrapped(
         owner,
         `rpc ${method}`,
@@ -2363,6 +2500,10 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
             result = await handler.handler(parsedInput, {
               experimental_caller: caller,
               experimental_signal: invocationSignal,
+              // VK EXPERIMENTAL: only a plugin that declared the policy sees the mark.
+              ...(owner.manifest.vkRpcCallerPolicy
+                ? { experimental_vkCaller: vkCaller ?? VK_UNKNOWN_CALLER }
+                : {}),
             });
           } catch (error) {
             const refusal = readPluginRpcRefusal(error);
@@ -2442,7 +2583,18 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         plugin,
         `cli ${registration.name}`,
         async (signal) => {
-          const result = await registration.run(argv, { ...ctx, signal });
+          // VK EXPERIMENTAL: only a plugin that declared the policy sees the mark.
+          const { experimental_vkCaller, ...stockCtx } = ctx;
+          const result = await registration.run(argv, {
+            ...stockCtx,
+            signal,
+            ...(plugin.manifest.vkRpcCallerPolicy
+              ? {
+                  experimental_vkCaller:
+                    experimental_vkCaller ?? VK_UNKNOWN_CALLER,
+                }
+              : {}),
+          });
           if (typeof result?.exitCode !== "number") {
             throw new Error(
               "cli run() must return { exitCode: number, stdout?, stderr? }",
@@ -2580,12 +2732,113 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       return { tools, selectedSkillIdsByPlugin, dynamicInstructions };
     },
 
-    async resolveProviderEnv({ providerId, context }) {
+    // VK EXPERIMENTAL — absent from upstream bb.
+    listVkContextContributions() {
+      const tools = collectAgentTools();
+      return [...loaded.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([pluginId, plugin]) => ({
+          pluginId,
+          required: VK_REQUIRED_PLUGIN_IDS.includes(pluginId),
+          instructions: plugin.handle.instructionProvider !== null,
+          configure: plugin.handle.agentConfigurationProvider !== null,
+          tools: tools
+            .filter((entry) => entry.pluginId === pluginId)
+            .map(({ record }) => record.name)
+            .sort(),
+          skills: plugin.manifest.skillsRootPaths
+            .flatMap((root) => vkListSkillDirs(root))
+            .sort(),
+        }));
+    },
+
+    // VK EXPERIMENTAL — absent from upstream bb.
+    async resolveVkSessionPolicy({ context, required = false }) {
+      const policies: VkSessionPolicy[] = [];
+      const resolvers = [...loaded.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .flatMap(([pluginId, plugin]) => {
+          const resolver = plugin.handle.vkSessionPolicyResolver;
+          return resolver === null ? [] : [{ pluginId, plugin, resolver }];
+        });
+      // The resolver sees the thread's metadata under its own id, as
+      // `configure` does, so a plugin can recognise threads it started.
+      const metadataByPluginId = new Map<string, JsonObject>();
+      if (context.thread.id !== "") {
+        for (const row of listThreadPluginMetadataRows(
+          deps.db,
+          context.thread.id,
+          resolvers.map(({ pluginId }) => pluginId),
+        )) {
+          const metadata = parsePersistedPluginMetadata(row.metadataJson);
+          if (metadata !== undefined) {
+            metadataByPluginId.set(row.pluginId, metadata);
+          }
+        }
+      }
+      for (const { pluginId, plugin, resolver } of resolvers) {
+        const outcome = await invokeWrapped(
+          plugin,
+          "vk session policy",
+          async () =>
+            raceTimeout(
+              Promise.resolve(
+                resolver({
+                  ...context,
+                  pluginMetadata: deepFreezePluginMetadata(
+                    metadataByPluginId.get(pluginId) ?? {},
+                  ),
+                }),
+              ).then((value) => {
+                if (value === null || value === undefined) return null;
+                const parsed = vkSessionPolicySchema.safeParse(value);
+                if (!parsed.success) {
+                  throw new Error(
+                    `invalid session policy: ${parsed.error.message}`,
+                  );
+                }
+                return parsed.data;
+              }),
+              VK_SESSION_POLICY_TIMEOUT_MS,
+              `timed out after ${VK_SESSION_POLICY_TIMEOUT_MS}ms`,
+            ),
+        );
+        if (!outcome.ok && required)
+          throw new Error(
+            `vk_required_session_policy_resolution_failed:${pluginId}`,
+          );
+        if (outcome.ok && outcome.value !== null) {
+          if (!required) return { pluginId, policy: outcome.value };
+          policies.push(outcome.value);
+        }
+      }
+      return policies.length
+        ? {
+            pluginId: "__vk.system-ceiling",
+            policy: intersectVkSessionPolicies(policies),
+          }
+        : null;
+    },
+
+    async resolveProviderEnv({ providerId, context, vkPluginAllowed }) {
       const entries: PluginResolvedProviderEnv["entries"] = [];
       const ownerByName = new Map<string, string>();
-      for (const [pluginId, plugin] of loaded) {
+      for (const [pluginId, snapshot] of loaded) {
+        // VK EXPERIMENTAL: while a plugin drains, wait for its new instance and use that one.
+        let plugin = snapshot;
+        if (vkDrainGate.isDraining(pluginId)) {
+          await vkDrainGate.waitForEnd(pluginId);
+          plugin = loaded.get(pluginId) ?? snapshot;
+        }
         const resolve = plugin.handle.providerEnvResolvers.get(providerId);
         if (resolve === undefined) continue;
+        // VK EXPERIMENTAL: the plugin's own limit, when it declared one.
+        const vkPolicy = plugin.manifest.vk?.hookPolicy;
+        const envTimeoutMs = vkHookTimeoutMs(
+          vkPolicy,
+          "contributeEnv",
+          providerEnvResolveTimeoutMs,
+        );
         const outcome = await invokeWrapped(
           plugin,
           `provider environment for ${providerId}`,
@@ -2594,11 +2847,24 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
               Promise.resolve(resolve(context)).then((value) =>
                 validatePluginProviderEnvEntries(value),
               ),
-              providerEnvResolveTimeoutMs,
-              `timed out after ${providerEnvResolveTimeoutMs}ms`,
+              envTimeoutMs,
+              `timed out after ${envTimeoutMs}ms`,
             ),
         );
-        if (!outcome.ok) continue;
+        if (!outcome.ok) {
+          // VK EXPERIMENTAL: visible timeout; `required` stops the turn.
+          if (vkPluginAllowed?.(pluginId) ?? true) {
+            handleVkEnvFailure({
+              pluginId,
+              policy: vkPolicy,
+              timeoutMs: envTimeoutMs,
+              error: outcome.error,
+              threadId: context.threadId,
+              projectId: context.projectId,
+            });
+          }
+          continue;
+        }
         for (const entry of outcome.value) {
           const earlierPluginId = ownerByName.get(entry.name);
           if (earlierPluginId !== undefined) {
@@ -2682,7 +2948,17 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       return collectAgentTools().find((entry) => entry.record.name === name);
     },
 
-    async invokeAgentTool({ pluginId, record, input, ctx }) {
+    async invokeAgentTool({ pluginId, record: requestedRecord, input, ctx }) {
+      // VK EXPERIMENTAL: a draining plugin's tool call waits for the new instance and runs its tool of that name.
+      let record = requestedRecord;
+      if (vkDrainGate.isDraining(pluginId)) {
+        await vkDrainGate.waitForEnd(pluginId);
+        record =
+          loaded
+            .get(pluginId)
+            ?.handle.agentTools.find((tool) => tool.name === record.name) ??
+          requestedRecord;
+      }
       const owner = loaded.get(pluginId);
       if (owner === undefined || !owner.handle.agentTools.includes(record)) {
         return {
@@ -2798,6 +3074,10 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     },
 
     async resolveMention({ pluginId, itemId }) {
+      // VK EXPERIMENTAL: a draining plugin's mention is resolved by its new instance.
+      if (vkDrainGate.isDraining(pluginId)) {
+        await vkDrainGate.waitForEnd(pluginId);
+      }
       const separatorIndex = itemId.indexOf(":");
       const providerId =
         separatorIndex > 0 ? itemId.slice(0, separatorIndex) : "";
@@ -2831,6 +3111,13 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         };
       }
       const provider = lookup.value;
+      // VK EXPERIMENTAL: the plugin's own limit, when it declared one.
+      const vkPolicy = loaded.get(pluginId)?.manifest.vk?.hookPolicy;
+      const resolveTimeoutMs = vkHookTimeoutMs(
+        vkPolicy,
+        "mentionResolve",
+        mentionResolveTimeoutMs,
+      );
       const outcome = await invokeWrapped(
         lookup.owner,
         `mention resolve ${providerId}`,
@@ -2840,8 +3127,8 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           resolvePromise.catch(() => {});
           const result: unknown = await raceTimeout(
             resolvePromise,
-            mentionResolveTimeoutMs,
-            `timed out after ${mentionResolveTimeoutMs}ms`,
+            resolveTimeoutMs,
+            `timed out after ${resolveTimeoutMs}ms`,
           );
           const record = result as {
             context?: unknown;
@@ -2899,6 +3186,13 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         },
       );
       if (outcome.ok) return { ok: true, ...outcome.value };
+      noteVkHookFailure({
+        hook: "mentionResolve",
+        pluginId,
+        policy: vkPolicy,
+        timeoutMs: resolveTimeoutMs,
+        error: outcome.error,
+      }); // VK EXPERIMENTAL
       return { ok: false, error: outcome.error };
     },
 
@@ -2974,7 +3268,10 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
                 excludedKeys: new Set([...excludedKeys, ...runningSchedules]),
                 limit: SCHEDULE_SWEEP_BATCH_SIZE,
                 now,
-                pluginIds: [...loaded.keys()],
+                // VK EXPERIMENTAL: a draining plugin's due schedules stay due and run once its new instance is live.
+                pluginIds: [...loaded.keys()].filter(
+                  (pluginId) => !vkDrainGate.isDraining(pluginId),
+                ),
               }),
         key: (row) => pluginScheduleKey(row),
         process: (row) => {
@@ -2985,11 +3282,26 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           if (owner === undefined || schedule === undefined) return;
           const key = pluginScheduleKey(row);
           if (runningSchedules.has(key)) return;
+          const newNextRunAt = nextCronRunAt(schedule.cron, now);
+          // VK EXPERIMENTAL: an isolated schedule runs without holding the sweep.
+          const vkOptions = vkScheduleRunner.resolve(owner.manifest, schedule);
+          if (vkOptions !== null) {
+            vkScheduleRunner.dispatch({
+              pluginId: row.pluginId,
+              name: row.name,
+              run: schedule.fn as (context: { signal: AbortSignal }) => void,
+              options: vkOptions,
+              expectedNextRunAt: row.nextRunAt,
+              newNextRunAt,
+              now,
+            });
+            return;
+          }
           const claimed = claimPluginScheduledRun(deps.db, {
             pluginId: row.pluginId,
             name: row.name,
             expectedNextRunAt: row.nextRunAt,
-            newNextRunAt: nextCronRunAt(schedule.cron, now),
+            newNextRunAt,
             now,
           });
           if (!claimed) return;
@@ -3017,4 +3329,15 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       });
     },
   };
+}
+
+/** VK EXPERIMENTAL: skill folder names directly under a plugin skills root. */
+function vkListSkillDirs(root: string): string[] {
+  try {
+    return readdirSync(root).filter((name) =>
+      existsSync(join(root, name, "SKILL.md")),
+    );
+  } catch {
+    return [];
+  }
 }

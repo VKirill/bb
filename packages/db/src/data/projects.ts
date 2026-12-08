@@ -20,6 +20,7 @@ import { projects, projectSources } from "../schema.js";
 import { createProjectId, createProjectSourceId } from "../ids.js";
 import { toProjectSource } from "./project-sources.js";
 import { createOrderKeyAfter, createOrderKeyBetween } from "./order-keys.js";
+import { clearVkHiddenProject, markVkProjectHidden } from "./vk-hidden-projects.js"; // VK EXPERIMENTAL (hidden-projects)
 
 export interface CreateProjectLocalPathSourceInput {
   type: "local_path";
@@ -231,6 +232,38 @@ export function findOrCreateProjectByLocalPathSource(
   return { project, source: toProjectSource(source) };
 }
 
+// VK EXPERIMENTAL (hidden-projects): atomically create a new hidden project and record its marker in plugin_kv
+// inside the same transaction BEFORE realtime notifications fire; never reuse or hide an existing project at the path.
+export function createVkHiddenProject(
+  db: DbConnection,
+  notifier: DbNotifier,
+  input: CreateProjectInput & { originPluginId?: string | null },
+):
+  | { kind: "path_conflict"; existingProjectId: string }
+  | { kind: "created"; project: ProjectRow; source: ReturnType<typeof toProjectSource> } {
+  const result = db.transaction(
+    (tx) => {
+      const existing = getPublicProjectWithLocalPathSource(tx, input.source);
+      if (existing) {
+        return { kind: "path_conflict" as const, existingProjectId: existing.project.id };
+      }
+      const inserted = insertProject(tx, input);
+      markVkProjectHidden(tx, inserted.project.id, input.originPluginId ?? null);
+      return { kind: "created" as const, ...inserted };
+    },
+    { behavior: "immediate" },
+  );
+  if (result.kind === "path_conflict") {
+    return result;
+  }
+  notifyProjectCreated(notifier, result.project.id);
+  return {
+    kind: "created",
+    project: result.project,
+    source: toProjectSource(result.source),
+  };
+}
+
 const prepareGetProject = (db: DbQueryConnection) =>
   db
     .select()
@@ -429,6 +462,7 @@ export function deleteProject(
 ) {
   const existing = db.select().from(projects).where(eq(projects.id, id)).get();
   if (!existing) return false;
+  clearVkHiddenProject(db, id); // VK EXPERIMENTAL (hidden-projects)
   db.delete(projects).where(eq(projects.id, id)).run();
   notifier.notifyProject(id, ["project-deleted"]);
   return true;

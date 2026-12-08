@@ -38,7 +38,7 @@ import { VoiceInputButton } from "@/components/promptbox/VoiceInputButton";
 import { VoiceRecordingBar } from "@/components/promptbox/VoiceRecordingBar";
 import { FailedVoiceRecordings } from "@/components/promptbox/FailedVoiceRecordings";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
-import { ImageLightbox } from "@/components/ui/image-lightbox";
+import { VkSdkImageLightbox } from "@/components/ui/vk-sdk-image-lightbox"; // VK EXPERIMENTAL
 import { ComposerMentionIcon } from "@/components/promptbox/mentions/PromptMentionIcon";
 import {
   describePromptMention,
@@ -74,6 +74,7 @@ import {
   useActiveComposer,
   useComposerView,
   useEnvironmentProviders,
+  experimental_useComposerSelection as useComposerSelection,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
@@ -210,7 +211,7 @@ export const pluginSdkAppImplementation = {
   experimental_matchesShortcutKey: matchesAppShortcutKey,
   experimental_sliceUtf16Head: sliceUtf16Head,
   experimental_searchPickerOptions: searchPickerOptions,
-  experimental_ImageLightbox: ImageLightbox,
+  experimental_ImageLightbox: VkSdkImageLightbox,
   experimental_PromptMentionIcon: ComposerMentionIcon,
   experimental_describePromptMention: describePromptMention,
   experimental_promptMentionClipboardAttributes:
@@ -219,6 +220,7 @@ export const pluginSdkAppImplementation = {
   experimental_PluginIcon: PluginIcon,
   experimental_ThreadTitleText: ThreadTitleText,
   useComposerView,
+  experimental_useComposerSelection: useComposerSelection,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,

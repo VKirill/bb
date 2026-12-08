@@ -896,6 +896,29 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         ],
       },
       {
+        id: "composer-state",
+        title: "Draft prompt state & locking",
+        summary:
+          "Reads the draft prompt, and can block typing while the plugin works. With this, a plugin can:",
+        bullets: [
+          "Read the draft prompt's text, whether it is empty, and how many files are attached",
+          "Read the prompt box's layout and whether the thread is already running a turn",
+          "Read the native root new-thread selections and exact environment create request with resolved project/source/host/path provenance or explicit resolving/unsupported states",
+          "Lock the input and release it again, so the draft prompt cannot change mid-operation",
+          "Mark the thread row as running while the input is locked, with a [thread row status](thread-row-status)",
+        ],
+        apiSymbols: [
+          "ComposerView",
+          "ExperimentalComposerEnvironmentSelection",
+          "ExperimentalComposerEnvironmentProvenance",
+          "ExperimentalComposerSelectionSnapshot",
+          "PluginComposerApi",
+          "PluginComposerApi.experimental_vkSetDispatchData",
+          "PluginComposerApi.experimental_vkAttachFiles",
+          "PluginSdkApp.experimental_useComposerSelection",
+        ],
+      },
+      {
         id: "composer-plus-menu",
         title: "The + and send menus",
         summary:
@@ -982,6 +1005,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "PluginComposerApi.setSelection",
           "PluginComposerApi.selection",
           "ComposerSelection",
+          "PluginComposerApi.experimental_vkSetDispatchData",
+          "PluginComposerApi.experimental_vkAttachFiles",
         ],
       },
     ],
@@ -1222,12 +1247,14 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Give agents native tools that work like bb's built-in ones",
           "Choose per thread which tools and skills are available",
           "Add instructions to the system prompt when a session starts",
+          "Feature-test the VK required-session capability before spawning a thread with a durable resource ceiling",
         ],
         apiSymbols: [
           "PluginAgents",
           "PluginAgentToolContext",
           "PluginRowPresentation",
           "PluginRowLabels",
+          "VkRequiredSessionPolicy",
         ],
         firstParty: [
           "Account Pooler [Experimental]",
@@ -1805,6 +1832,84 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         experimental: true,
       },
       {
+        id: "vk-plugin-lifecycle",
+        title: "VK managed plugin lifecycle",
+        summary:
+          "An opt-in server export coordinates host-owned integrations before plugin transitions.",
+        bullets: [
+          "Export experimental_vkLifecycle alongside the default factory; use server.experimental_vkPluginLifecycle to detect support",
+          "Receive enable on cold load, disable before unloading, and remove even when already disabled; reload and shutdown do not run destructive transitions",
+          "Read and update namespaced kv progress and call declared host RPC methods over the existing authenticated transport",
+          "Throw when cleanup is incomplete: standard UI, SDK and bb plugin disable/remove operations keep registration for retry",
+          "Keep handlers idempotent and imports free of side effects; the normal factory is not started to remove a disabled plugin",
+          "A 30-minute deadline aborts host calls and expires the context; this API does not roll back side effects already completed on other machines",
+        ],
+        apiSymbols: [
+          "ExperimentalVkPluginLifecycleAction",
+          "ExperimentalVkPluginLifecycleContext",
+          "ExperimentalVkPluginLifecycleHandler",
+          "PluginServerApi.experimental_vkPluginLifecycle",
+        ],
+      },
+      {
+        id: "vk-hook-policy",
+        title: "VK hook time limits and visible timeouts",
+        summary:
+          "Raises the time limit of a plugin's own hooks and reports timeouts. With this, a plugin can:",
+        bullets: [
+          "Declare vk.hookPolicy in package.json (top-level vk key beside bb): messageDispatch up to 30000 ms, contributeEnv up to 15000 ms (optional required: true), mentionResolve up to 30000 ms; values are clamped to 1000..max, invalid entries are ignored with a log line",
+          "A timeout of a declared hook appends a service row to the thread timeline and calls every callback registered with bb.vk.experimental_vkOnHookTimeout",
+          "contributeEnv required: true makes a timeout or error of the resolver stop the turn with a retryable 503 (vk_required_env_unavailable) instead of dropping the env silently",
+          "A plugin that declares nothing keeps the stock limits and behaviour; feature-test with typeof bb.vk?.experimental_vkOnHookTimeout === \"function\"",
+          "On VK Core builds, bb.vk.experimental_vkDirectoryMove is true when Core exposes Lane Pilot's pre-attach directory move checkpoint; feature-test this member before showing relocation controls",
+        ],
+        apiSymbols: [
+          "ExperimentalVkHookName",
+          "ExperimentalVkHookPolicy",
+          "ExperimentalVkHookTimeoutEvent",
+          "PluginVkApi",
+          "PluginVkApi.experimental_vkOnHookTimeout",
+          "PluginVkApi.experimental_vkDirectoryMove",
+          "BbPluginApi.vk",
+        ],
+      },
+      {
+        id: "vk-rpc-caller",
+        title: "VK rpc caller identity",
+        summary:
+          "Tells a plugin whether an rpc or CLI call comes from the owner's app, the owner's CLI, an agent session or an anonymous script. With this, a plugin can:",
+        bullets: [
+          "Declare vk.rpcCallerPolicy: true in package.json (top-level vk key beside bb); only then do rpc handlers (second argument) and CLI run(argv, ctx) receive experimental_vkCaller",
+          "Refuse sensitive methods unless kind is owner-ui or owner-cli; agent-thread is proven by a per-thread token core puts in the agent's env (BB_VK_THREAD_TOKEN), unknown is a call with no marks",
+          "owner-ui and owner-cli are client-asserted marks: they stop scripts that carry none, not a client that forges them on purpose; keep an owner confirmation for anything that must resist that",
+          "A plugin that declares nothing, or a stock core, sees no experimental_vkCaller; feature-test with ctx.experimental_vkCaller === undefined",
+        ],
+        apiSymbols: [
+          "ExperimentalVkRpcCaller",
+          "ExperimentalVkRpcCallerKind",
+          "ExperimentalVkRpcCallerEvidence",
+        ],
+      },
+      {
+        id: "vk-schedule-options",
+        title: "VK isolated schedules",
+        summary:
+          "Starts a cron run without holding the other schedules of the sweep. With this, a plugin can:",
+        bullets: [
+          "Register with bb.background.experimental_vkSchedule(name, cron, fn, { isolated: true }), or set package.json vk.schedules.<name> for a plain bb.background.schedule; API options win",
+          "The function receives { signal }, aborted on timeout (default 15 minutes, at most 6 hours) and when the plugin is disposed, reloaded or disabled",
+          "One run per schedule: a due tick while the previous run still goes is skipped; at most 8 isolated runs at once",
+          "A timeout is recorded as an error with the text timeout after <N>ms",
+          "Feature-test with typeof bb.background.experimental_vkSchedule === \"function\"; schedules without the option run one after another as in upstream",
+        ],
+        apiSymbols: [
+          "ExperimentalVkScheduleContext",
+          "ExperimentalVkScheduleHandler",
+          "ExperimentalVkScheduleOptions",
+          "PluginBackground.experimental_vkSchedule",
+        ],
+      },
+      {
         id: "bb-sdk",
         tagline: "Create threads and projects from plugin code",
         title: "The bb SDK",
@@ -1859,6 +1964,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "PluginBbSdk.threads.experimental_listCascade",
           "PluginBbSdk.threads.experimental_regenerateTitle",
           "PluginBbSdk.threads.experimental_headState",
+          "PluginBbSdk.threads.experimental_vkInspectRequiredSessionPolicies",
         ],
         firstParty: [
           "Account Pooler [Experimental]",

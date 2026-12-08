@@ -40,6 +40,7 @@ import {
   type ComposerSubmitOptions,
   type ComposerView,
   type ExperimentalTabRegistration,
+  type ExperimentalComposerSelectionSnapshot,
   type ExperimentalAppOverlayRegistration,
   type InternalDoNotUseSetupGuideSectionRegistration,
   type ExperimentalSidebarNavigationActions,
@@ -63,6 +64,7 @@ import {
   type PluginComposerTextEffect,
   type PluginComposerThreadRowStatus,
   type PluginFileOpenerRegistration,
+  type PluginVkImageEditorRegistration,
   type PluginHomepageSectionRegistration,
   type PluginCommandRegistration,
   type ExperimentalComposerCommandRegistration,
@@ -374,6 +376,16 @@ export interface ComposerLog {
    * queued-message scope rejects, as the app does.
    */
   selections: ComposerSelection[];
+  /**
+   * Latest `experimental_vkSetDispatchData` value on this harness composer.
+   * Null means cleared. The harness has no Send pipeline, so it only records.
+   */
+  dispatchData: JsonValue | null;
+  /**
+   * Files passed to `experimental_vkAttachFiles` on this harness composer, in
+   * order. The harness has no upload pipeline, so it only records them.
+   */
+  attachedFiles: File[];
 }
 
 interface TestComposerStore {
@@ -1871,6 +1883,22 @@ function testLazy<T extends React.ComponentType<any>>(
   return TestLazy;
 }
 
+function useTestComposerSelection(): ExperimentalComposerSelectionSnapshot {
+  const scope = useSlotEnv(
+    "experimental_useComposerSelection",
+  ).composer.getScope();
+  return {
+    status: "unsupported",
+    scope,
+    reason:
+      scope.kind === "new-thread"
+        ? "native-selection-unavailable"
+        : scope.kind === "thread"
+          ? "existing-thread"
+          : scope.kind,
+  };
+}
+
 const testPluginSdkApp = {
   experimental_lazy: testLazy,
   experimental_getApplicationLinkApprovals: async (): Promise<string[]> => [],
@@ -2366,6 +2394,7 @@ const testPluginSdkApp = {
       };
     }, [composer, version]);
   },
+  experimental_useComposerSelection: useTestComposerSelection,
 } satisfies PluginSdkApp;
 
 interface PluginRuntimeHost {
@@ -2427,6 +2456,7 @@ export interface CapturedPluginApp {
   threadActions: PluginThreadActionRegistration<unknown>[];
   browserToolbarActions: ExperimentalPluginBrowserToolbarActionRegistration[];
   fileOpeners: PluginFileOpenerRegistration[];
+  vkImageEditors: PluginVkImageEditorRegistration[];
   sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
   diffRenderers: PluginDiffRendererRegistration[];
   composers: ExperimentalComposerRegistration[];
@@ -3641,6 +3671,8 @@ export function renderSlot<
     focusCount: 0,
     submits: [],
     selections: [],
+    dispatchData: null,
+    attachedFiles: [],
   };
   const composerOwnership = { active: true };
   const composerIsAvailable = () =>
@@ -3710,6 +3742,17 @@ export function renderSlot<
     isAvailable: composerIsAvailable,
     focus() {
       composerLog.focusCount += 1;
+    },
+    // VK EXPERIMENTAL: the harness has no Send pipeline; it only records.
+    vkSetDispatchData(_pluginId, data) {
+      composerLog.dispatchData = data;
+    },
+    // VK EXPERIMENTAL: the harness has no upload pipeline; it only records.
+    async vkAttachFiles(_pluginId, files) {
+      if (composerScope.kind === "queued-message") {
+        throw new Error("A queued message can't take new attachments.");
+      }
+      composerLog.attachedFiles.push(...files);
     },
     async setSelection(selection) {
       if (composerScope.kind === "queued-message") {

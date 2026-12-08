@@ -29,6 +29,7 @@ import {
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import { subscribeComposerSubmitted } from "./composer-submissions";
 import { mentionText } from "./initial-prompt-seed";
+import { attachVkFilesToComposer } from "./vk-image-editor"; // VK EXPERIMENTAL
 import {
   getComposerEditorBridge,
   subscribeComposerEditorBridge,
@@ -45,6 +46,7 @@ export type ComposerSource = Pick<
   | "setSelection"
   | "getSelection"
   | "subscribeSelection"
+  | "vkSetDispatchData"
 >;
 
 type ComposerLifecycle = Pick<
@@ -183,6 +185,17 @@ function composerHandleTarget(source: ComposerSource): ComposerHandleTarget {
         );
       return true;
     },
+    // VK EXPERIMENTAL: attach files to the draft.
+    vkAttachFiles: (_pluginId, files) =>
+      attachVkFilesToComposer(
+        source.scope.kind,
+        getComposerEditorBridge(key),
+        files,
+      ),
+    // VK EXPERIMENTAL: composer dispatch data.
+    ...(source.vkSetDispatchData !== undefined
+      ? { vkSetDispatchData: source.vkSetDispatchData }
+      : {}),
     ...(hostSetSelection !== undefined
       ? {
           setSelection: (selection: ComposerSelection) =>

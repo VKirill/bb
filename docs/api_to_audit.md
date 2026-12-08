@@ -528,6 +528,36 @@ that needs a fixed menu position uses `experimental_placement: "menu"`. The
 overflow menu draws no separators between groups. Generated messages
 (automations, other threads, bb) get no actions.
 
+## VK managed plugin lifecycle
+
+`experimental_vkLifecycle` is an opt-in named server export typed by `ExperimentalVkPluginLifecycleHandler`. `PluginServerApi.experimental_vkPluginLifecycle` advertises support. Implementation is isolated in the server and SDK `vk-plugin-lifecycle.ts` modules. Enable executes on cold loads, not ordinary reloads; disable/remove execute before disposal. Disabled removal imports only the named handler, without running the default factory. Existing UI/SDK/CLI plugin mutations share these gates. Host RPC uses the existing protocol without a wire change.
+
+`vk.lifecycle.drain` (package.json top level) opts a plugin into `reload` and `shutdown` actions of `experimental_vkLifecycle`, run in the instance being replaced or stopped with a deadline, while new dispatch, env, mention, tool-call and schedule work for the plugin waits for the new instance. `bb.vk.startReason` and `bb.vk.afterDrain` describe the new instance. In-memory state only. Stabilization requires deciding whether the drain belongs in the stock reload sequence, and whether the new factory should run before or after the drain.
+
+Audit multi-host partial progress, unavailable hosts, disabled-plugin removal after server restart, changed/missing handler source, artifact retention and cancellation, and recovery after a failed enable. Registered handlers cannot silently disappear. Hooks must record idempotent progress; rejection preserves registration but cannot undo completed host effects. A 30-minute deadline cancels host calls and expires KV access. Do not stabilize until lifecycle cleanup has installed-host evidence across reload, disable, re-enable and remove.
+
+## VK hook policy
+
+`vk.hookPolicy` (top-level `vk` key of the plugin package.json, parsed leniently by the server `vk-hook-policy.ts`) sets per-plugin limits for the `message.dispatch` decision box, the provider env resolver and mention `resolve`, and `bb.vk.experimental_vkOnHookTimeout(cb)` reports a timeout of a declared hook. Opt-in: a plugin without the key keeps stock limits and silent behaviour. `contributeEnv.required` turns a resolver timeout or error into a retryable 503 `vk_required_env_unavailable` before the turn starts. No wire or schema change. Audit the shape of `bb.vk` once the other VK namespaces land and whether upstream wants per-plugin limits natively.
+
+## VK directory move capability
+
+`bb.vk.experimental_vkDirectoryMove` is `true` on VK Core builds that run the pre-attach `experimental_vk_directory_move` checkpoint. Lane Pilot opts into ownership with `vk.directoryMove: true` and registers the RPC with `prepare`, `commit` and `abort` phases; Core passes the thread, project, source and target environments plus a deterministic operation token. A missing or unavailable owner RPC fails a move closed, while Core without the VK capability leaves the legacy path untouched. No host-daemon protocol or database schema change. Stabilization requires recovery evidence for interrupted commit, same-thread serialization and plugin reload/disable while a fence is retained.
+
+## VK isolated schedules
+
+`bb.background.experimental_vkSchedule(name, cron, fn, options)` and the package.json top-level `vk.schedules.<name>` start a due schedule without awaiting it, so one slow run does not hold the other schedules of `sweepDueSchedules`. Implementation is isolated in the server and SDK `vk-schedule-options.ts` modules. One run per (plugin, name), a ceiling of 8 isolated runs, a 15-minute default timeout (6 hours at most) and an abort on dispose, reload or disable. A timeout is stored as `last_status = "error"`, not as a new status value, so the schedule status contract is unchanged.
+
+Audit a function that ignores its signal (it keeps its slot until it settles), skipped ticks (`next_run_at` moves on, nothing is queued), the lenient manifest parser, and plugins that register the same name with and without the option. Do not stabilize before a real long schedule has run isolated on a hub across reload and disable.
+
+## VK thread keys
+
+`bb.sdk.threads.experimental_vkSpawnKeyed`, `experimental_vkFindByKey` and `experimental_vkFindByPluginMetadata` are optional methods on the plugin-bound SDK, implemented in the server `vk-thread-keys.ts`. The key is stored in the reserved `__vk.key` field of the spawning plugin's own thread plugin-metadata row, checked and inserted in the thread-create transaction; a deleted thread frees it. No table, migration or host protocol change; stock `threads.spawn` and `threads.list` are unchanged. Stabilization requires deciding whether keys should be first-class on `threads.spawn` upstream.
+
+## VK required-session-policy inspection
+
+`bb.sdk.threads.experimental_vkInspectRequiredSessionPolicies({ threadIds })` is an optional method on the plugin-bound SDK, implemented in the server `vk-required-session-policy-inspection.ts`. It reports the stored required-session-policy snapshot of up to 200 public threads per call — `valid` (with the `{ version: 1, policy, ceiling? }` snapshot), `absent`, `invalid` (`incomplete_snapshot` | `malformed_snapshot` | `digest_mismatch`) or `unavailable` — using the same marker/row consistency, strict schema and digest checks as the internal reader, inside one read transaction. Input is strict: exactly `threadIds`, no duplicates, no caller-supplied plugin id or namespace; invalid input rejects the whole call before any lookup. Visibility uses the existing `requirePublicThread` rule (missing, deleted thread or deleted project all report `unavailable`); the method is instance-wide — any loaded plugin may inspect any public thread — and says nothing about effective runtime enforcement. `absent` means no stored requirement was found, never proof of unrestricted behavior. No table, migration, HTTP route or host protocol change; the method stays optional so older hosts and upstream builds are unaffected. Stabilization requires deciding whether inspection should be owner-scoped or first-class on a thread read upstream.
+
 ## `app.commands.register`
 
 Unprefixed by explicit request. Registers frontend commands
@@ -3518,6 +3548,34 @@ Docs: `frontend-renderer-slots.md`, `backend-cli-agents.md` (form rows),
 6. **Form rows.** Decide whether form and extension rows need distinct `kind`
    values.
 
+## `experimental_useComposerSelection` (`@get-bb/plugin-sdk/app`)
+
+**Experimental, added 2026-09-25.** A reactive read-only hook for the host-owned
+root new-thread composer. When ready it returns selected project, provider,
+model, reasoning level, optional service tier, and environment selection. The
+environment distinguishes reuse from provisioning and includes host id or
+path only when the composer has resolved those facts. While native catalogs or
+the environment are unresolved, the hook returns `status: "resolving"` with
+the new-thread scope and no inferred values. Composer surfaces without a
+native root selection return `status: "unsupported"` with the actual scope and
+a reason; existing-thread pickers are intentionally not represented by this
+API. A ready snapshot also carries the exact host-owned
+`CreateThreadEnvironmentArgs` as `environmentRequest`, plus
+`environmentProvenance` with the selected project and only a confirmed source,
+host, and path. Root compose has no section selection, so `sectionId` is
+explicitly `null`; a plugin's own section selection remains plugin-owned. Pass
+`environmentRequest` unchanged to `bb.sdk.threads.spawn` instead of rebuilding
+provider inputs or inferring a checkout from its display label. It does not
+read DOM state, change picker state, or touch the draft.
+
+**Audit before stabilizing.** Verify selection reactivity when project,
+environment, provider, model, reasoning, or tier changes while a plugin panel
+action is open; ensure the provider can render before a thread id exists and
+that draft persistence is unaffected. Reassess the environment union against
+new provisioning types and identify whether embedded plugin-owned new-thread
+composers should expose their local selection. Confirm all non-root composer
+surfaces continue to return `unsupported` rather than a guessed default.
+
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** Items 1 (a newly required create-thread
@@ -5758,6 +5816,10 @@ Audit before stabilization: immutable cross-project ownership, cross-host
 cleanup, archive/delete retries, creation races, and preservation of existing
 unowned threads.
 
+## experimental_vkSetDispatchData
+
+`useComposer().experimental_vkSetDispatchData(data | null)` attaches plugin-owned JSON to the next ordinary Send in this new-thread composer without changing text. Uses the existing `experimental_submission` dispatch contract. Data stays on failed sends, clears on success, scope change, or plugin unmount. A second plugin cannot replace another plugin’s pending data. No global project selection, persistence, or daemon protocol change. Stabilization requires multi-plugin composition and reload persistence semantics.
+
 ## Environment provider location (`locate`)
 
 `PluginEnvironmentProviderDefinition.locate({ host, projectCheckout, inputs })`
@@ -6513,3 +6575,15 @@ roots retain their manual order. Other sort modes retain their existing behavior
 Before stabilizing, confirm that durable status transitions are the right
 activity boundary for sidebar consumers, whether background activity should be
 represented separately, and whether the legacy-zero sentinel should remain.
+
+## `PluginAgents.experimental_vkRequiredSessionPolicy`
+
+**VK experimental.** Returns the source-build capability facts for static required thread resource snapshots. Lane Pilot must check the complete capability object before spawning a selected or empty policy. Session creation validates and persists a strict typed snapshot with an independent full-payload digest and an atomic required marker; ordinary plugin metadata cannot write or remove it. Parent, fork-source, and lifecycle-owner ceilings are intersected at child creation. A required policy whose provider groups or instruction switches are unsupported fails before the first provider request. The live provider bridge separately advertises required-policy version `1` during its handshake; old bridges reject the session request.
+
+Compiled MAIN `sourceHash` follows the Lane Pilot `lp-owned-1` ordered serialization or newer versioned canonical body digest, and core verifies it on create/read. A separate database digest covers the entire validated profile snapshot, including its provenance hash.
+
+The current source capability matrix is in `VK_REQUIRED_SESSION_POLICY_CAPABILITY` in `packages/domain/src/vk-session-policy.ts`. Claude Code and Codex enforce the four resource groups (`bbPlugins`, `skills`, `mcpServers`, `nativePlugins`); OpenCode enforces the first three; Cursor enforces `bbPlugins` and `mcpServers`. Claude instruction switches are user/project instructions and Claude.ai sync; Codex and OpenCode enforce user/project instructions; Cursor enforces BB user instructions only. Environment-project-checkout, project-folders and `bb-bridge` remain required. Provider support means the core source/bridge implementation advertises and validates that matrix; it does not claim an installed Hub has the capability or provide an OS sandbox.
+
+**Audit before stabilizing.** Verify the matrix against each supported host's bridge build and provider version, full effective native inventories, retry/fork/nested spawn ceilings, and fallback paths. Add a provider/version keyed handshake only if the live protocol requires finer support than the bridge protocol version. Confirm the Lane Pilot full-text reader tool's exact registration and workspace binding before enabling its per-session read guard.
+
+`vk.rpcCallerPolicy` (top-level `vk` key of the plugin package.json, server `vk-rpc-caller.ts`) hands `experimental_vkCaller` (`owner-ui` | `owner-cli` | `unverified-owner` | `agent-thread` | `plugin` | `unknown`) to the plugin's rpc handlers and CLI `run` context. BB's HTTP API has no login, so without the opt-in owner login (`BB_VK_OWNER_AUTH`, ed25519 pairing, session cookie) browser/CLI marks are only `unverified-owner`; `owner-*` need a verified session or signature; `agent-thread` is verified through a per-thread HMAC token core adds to the agent's env. Audit whether upstream wants real caller authentication (an owner session) instead of marks.

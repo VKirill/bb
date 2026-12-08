@@ -2,6 +2,9 @@ import {
   rpcInvalidationTags,
   type ContractTagDeclarations,
 } from "@get-bb/plugin-sdk/internal/rpc-tags";
+import { VK_REQUIRED_SESSION_POLICY_CAPABILITY } from "@bb/domain/vk-session-policy";
+import type { ExperimentalVkScheduleOptions } from "@get-bb/plugin-sdk";
+import { vkNormalizeScheduleOptions } from "./vk-schedule-options.js";
 import {
   createThreadEventGate,
   type ThreadEventGate,
@@ -12,12 +15,19 @@ import {
   type NormalizedPluginEnvironmentComposition,
   type NormalizedPluginInteractionRequest,
 } from "@get-bb/plugin-sdk/internal/host-policy";
+import { listPluginVkContextContributions } from "./plugin-agent-contributions.js";
+import { createVkThreadKeyMethods } from "./vk-thread-keys.js";
+import { createVkRequiredSessionPolicyInspectionMethods } from "./vk-required-session-policy-inspection.js";
 import { createMachineBootstrapApi } from "../machines/bootstrap.js";
 import type { MachineEnrollments } from "../machines/enrollments.js";
 import { listServerAccessProviders } from "./plugin-server-access-registry.js";
 import { detachActivePluginToolCallForUserInput } from "./plugin-tool-calls.js";
+import { vkDetachToolCall } from "./vk-detach-tool-call.js"; // VK EXPERIMENTAL
+import { createVkSystemNoticeMethods } from "./vk-system-notice.js"; // VK EXPERIMENTAL
+import { createVkThreadInstructionsMethods } from "./vk-thread-instructions.js"; // VK EXPERIMENTAL
 import { fillPluginPresentation } from "./plugin-presentation.js";
 import { pluginDirectory } from "./plugin-directory.js";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
@@ -65,6 +75,7 @@ import type {
   PluginAiServices,
   PluginProviderDeclaration,
   ExperimentalPluginProviderEnvContext,
+  ExperimentalVkLifecycleStartReason,
   ExperimentalPluginProviderEnvEntry,
   ExperimentalPluginProviderEnvHealth,
   ExperimentalPluginProviderEnvHealthContext,
@@ -142,6 +153,7 @@ import {
 } from "./plugin-rpc-caller.js";
 import type { PluginInteractionResult } from "../interactions/pending-interactions.js";
 import type { PluginEventLog } from "./plugin-log.js";
+import { createVkHookPolicyApi } from "./vk-hook-policy.js"; // VK EXPERIMENTAL
 import {
   readPluginSettingsValues,
   writePluginSettingsUpdate,
@@ -248,6 +260,8 @@ interface PluginScheduleRecord {
   name: string;
   cron: string;
   fn: () => void | Promise<void>;
+  /** VK EXPERIMENTAL: options given to `bb.background.experimental_vkSchedule`. */
+  vkOptions?: ExperimentalVkScheduleOptions;
 }
 
 interface PluginCliRegistrationRecord {
@@ -309,7 +323,13 @@ export interface PluginApiHandle {
   >;
   agentConfigurationProvider: PluginAgentConfigurationProvider | null;
   instructionProvider: PluginInstructionProvider | null;
+  /** VK EXPERIMENTAL: this plugin's session policy resolver, if any. */
+  vkSessionPolicyResolver: PluginVkSessionPolicyResolver | null;
   mentionProviders: PluginMentionProviderRecord[];
+  /** VK EXPERIMENTAL: the previous instance finished its reload drain; read by `bb.vk.afterDrain`. */
+  vkSetAfterDrain(value: boolean): void;
+  /** VK EXPERIMENTAL: unique per plugin instance; `bb.vk.instanceId`, and `ctx.instanceId` of that instance's drain. */
+  readonly vkInstanceId: string;
   activate(): void;
   closeWebSockets(): void;
   invalidate(): void;
@@ -336,6 +356,11 @@ type PluginInstructionProvider = (ctx: {
 type PluginAgentConfigurationProvider = (
   context: PluginAgentConfigurationContext,
 ) => PluginAgentConfiguration;
+
+/** VK EXPERIMENTAL: see `PluginAgents.experimental_vkSessionPolicy`. */
+export type PluginVkSessionPolicyResolver = (
+  context: PluginAgentConfigurationContext,
+) => unknown;
 
 export type PluginProviderEnvResolver = (
   context: ExperimentalPluginProviderEnvContext,
@@ -366,6 +391,8 @@ function wrapSdkForPlugin(
   sdk: BbSdk,
   pluginId: string,
   threadEventGate: ThreadEventGate,
+  db: DbConnection,
+  assertLive: () => void,
 ): PluginBbSdk {
   return {
     ...sdk,
@@ -376,6 +403,20 @@ function wrapSdkForPlugin(
         return sdk.environments.experimental_create(
           args.hold === "user" ? args : { ...args, pluginId },
         );
+      },
+    },
+    // VK EXPERIMENTAL (hidden-projects): stamp owning pluginId on hidden projects created by plugins.
+    projects: {
+      ...sdk.projects,
+      create(args) {
+        if (args.experimental_vkHidden === true) {
+          return sdk.projects.create({
+            ...args,
+            experimental_vkOriginPluginId:
+              args.experimental_vkOriginPluginId ?? pluginId,
+          });
+        }
+        return sdk.projects.create(args);
       },
     },
     threads: {
@@ -423,6 +464,20 @@ function wrapSdkForPlugin(
       send(args) {
         return sdk.threads.send({ ...args, originPluginId: pluginId });
       },
+      // VK EXPERIMENTAL: experimental_vkSpawnKeyed, experimental_vkFindByKey, experimental_vkFindByPluginMetadata.
+      ...createVkThreadKeyMethods({
+        db,
+        pluginId,
+        sdk,
+        spawn: (args) =>
+          sdk.threads.spawn(withPluginThreadAttribution(args, pluginId)),
+      }),
+      // VK EXPERIMENTAL: experimental_vkInspectRequiredSessionPolicies.
+      ...createVkRequiredSessionPolicyInspectionMethods({ db, assertLive }),
+      // VK EXPERIMENTAL: experimental_vkSystemNotice.
+      ...createVkSystemNoticeMethods({ pluginId, assertLive }),
+      // VK EXPERIMENTAL: experimental_vkThreadInstructions.
+      ...createVkThreadInstructionsMethods({ db, assertLive }),
     },
   };
 }
@@ -548,6 +603,11 @@ export function createPluginApi(options: {
    * name. Empty when the manifest declares none.
    */
   declaredIconNames: ReadonlySet<string>;
+  /** VK EXPERIMENTAL: why this instance started, and whether its manifest declares `vk.lifecycle.drain`. */
+  vk?: {
+    startReason: ExperimentalVkLifecycleStartReason;
+    drainDeclared: boolean;
+  };
   brandingIcon: string | undefined;
   requestInteraction: (
     args: Omit<NormalizedPluginInteractionRequest, "presentation"> & {
@@ -616,6 +676,8 @@ export function createPluginApi(options: {
   } = options;
   let invalidated = false;
   let activated = false;
+  let vkAfterDrain = false;
+  const vkInstanceId = randomUUID(); // VK EXPERIMENTAL
   let wrappedSdk: PluginBbSdk | undefined;
   let pendingNeedsConfiguration: string | null = null;
   const pendingRegistrationProblems: string[] = [];
@@ -954,6 +1016,27 @@ export function createPluginApi(options: {
         ),
       );
     },
+    // VK EXPERIMENTAL: schedule with isolation options.
+    experimental_vkSchedule(name, cron, fn, options) {
+      assertLive();
+      const record = validateScheduleRegistration(
+        name,
+        cron,
+        fn as () => void | Promise<void>,
+        schedules,
+        (expression) => {
+          CronExpressionParser.parse(expression);
+        },
+      );
+      const warnings: string[] = [];
+      const vkOptions = vkNormalizeScheduleOptions(
+        options,
+        `schedule ${name} options`,
+        warnings,
+      );
+      for (const warning of warnings) emitLog("warn", warning);
+      schedules.push({ ...record, vkOptions });
+    },
   };
 
   const agentTools: PluginAgentToolRecord[] = [];
@@ -986,8 +1069,47 @@ export function createPluginApi(options: {
   let agentConfigurationProvider: PluginAgentConfigurationProvider | null =
     null;
   let instructionProvider: PluginInstructionProvider | null = null;
+  let vkSessionPolicyResolver: PluginVkSessionPolicyResolver | null = null;
 
   const agents: PluginAgents = {
+    // VK EXPERIMENTAL — absent from upstream bb.
+    experimental_vkDetachToolCall(text) {
+      assertLive();
+      return vkDetachToolCall(text);
+    },
+    // VK EXPERIMENTAL — absent from upstream bb.
+    experimental_vkContextContributions() {
+      assertLive();
+      return listPluginVkContextContributions();
+    },
+    // VK EXPERIMENTAL — absent from upstream bb.
+    experimental_vkSessionPolicy(resolver) {
+      assertLive();
+      if (vkSessionPolicyResolver !== null) {
+        throw new Error("session policy resolver is already registered");
+      }
+      if (typeof resolver !== "function") {
+        throw new Error(
+          "experimental_vkSessionPolicy requires a resolver function (context) => policy | null",
+        );
+      }
+      vkSessionPolicyResolver = resolver;
+    },
+    experimental_vkRequiredSessionPolicy() {
+      assertLive();
+      return structuredClone(VK_REQUIRED_SESSION_POLICY_CAPABILITY);
+    },
+    experimental_vkCompiledMainAgent() {
+      assertLive();
+      return {
+        persist: true as const,
+        bridgeAgentOptions: true as const,
+        requiredMarker: true as const,
+        snapshotDigest: true as const,
+        bridgeHandshakeVersion: 1 as const,
+        providerIds: ["claude-code"] as const,
+      };
+    },
     configure(provider) {
       assertLive();
       if (agentConfigurationProvider !== null) {
@@ -1078,6 +1200,7 @@ export function createPluginApi(options: {
   };
 
   const server: PluginServerApi = {
+    experimental_vkPluginLifecycle: true,
     get experimental_appUrl(): string | null {
       assertLive();
       return getAppUrl();
@@ -1107,7 +1230,9 @@ export function createPluginApi(options: {
           assertLive();
           if (!activated) {
             throw new Error(
-              "host plugin calls are unavailable during factory registration; call from a handler, service, or timer",
+              options.vk?.drainDeclared === true
+                ? "host plugin calls are unavailable in the factory of a plugin that declares vk.lifecycle.drain: call the host from a background service (bb.background.service) or a handler, which start after the previous instance has drained"
+                : "host plugin calls are unavailable during factory registration; call from a handler, service, or timer",
             );
           }
           if (typeof method !== "string" || contract[method] === undefined) {
@@ -1427,6 +1552,20 @@ export function createPluginApi(options: {
     server,
     hosts,
     experimental_aiServices,
+    // VK EXPERIMENTAL: `bb.vk`, built from one spread per VK function.
+    vk: {
+      ...createVkHookPolicyApi({
+        pluginId,
+        assertLive,
+        onDispose: (hook) => disposeHooks.push(hook),
+      }),
+      experimental_vkDirectoryMove: true,
+      startReason: options.vk?.startReason ?? "boot",
+      instanceId: vkInstanceId,
+      get afterDrain(): boolean {
+        return vkAfterDrain;
+      },
+    },
     get sdk(): PluginBbSdk {
       assertLive();
       const loopbackBaseUrl = getLoopbackBaseUrl();
@@ -1443,6 +1582,8 @@ export function createPluginApi(options: {
         }),
         pluginId,
         threadEventGate,
+        db,
+        assertLive,
       );
       return wrappedSdk;
     },
@@ -1490,7 +1631,14 @@ export function createPluginApi(options: {
     get instructionProvider() {
       return instructionProvider;
     },
+    get vkSessionPolicyResolver() {
+      return vkSessionPolicyResolver;
+    },
     mentionProviders,
+    vkSetAfterDrain(value) {
+      vkAfterDrain = value;
+    },
+    vkInstanceId,
     activate() {
       if (activated) return;
       assertLive();
