@@ -75,7 +75,7 @@ async function withVkCallerHeaders(
   return { ...init, headers };
 }
 
-export async function cliFetch(
+export function cliFetch(
   input: RequestInfo | URL,
   init?: CliRequestInit,
 ): Promise<Response> {
@@ -83,7 +83,9 @@ export async function cliFetch(
   new Headers(init?.headers).forEach((value, name) => {
     headers.set(name, value);
   });
-  return fetch(input, await withVkCallerHeaders(input, { ...init, headers }));
+  return withVkCallerHeaders(input, { ...init, headers }).then((nextInit) =>
+    fetch(input, nextInit),
+  );
 }
 
 function cliSdkFetch(timeoutMs: number | undefined): typeof cliFetch {
