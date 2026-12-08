@@ -31,7 +31,7 @@ interface TrackedPluginToolCall {
   callId: string;
   toolName: string;
   abandon(by: PluginToolCallAbandonment, reason: string): void;
-  detachWith(response: ToolCallResponse): void;
+  detachWith(response: ToolCallResponse): boolean;
 }
 
 const activeCall = new AsyncLocalStorage<TrackedPluginToolCall>();
@@ -49,9 +49,8 @@ export function detachActivePluginToolCallForUserInput(): void {
 // VK EXPERIMENTAL — absent from upstream bb: the same detach without a form (vk-detach-tool-call.ts).
 export function vkDetachActivePluginToolCall(text: string): boolean {
   const call = activeCall.getStore();
-  if (!call || call.controller.signal.aborted) return false;
-  call.detachWith(stubResponse(text));
-  return true;
+  if (!call) return false;
+  return call.detachWith(stubResponse(text));
 }
 
 function failedToolCallResponse(
@@ -87,7 +86,7 @@ export class PluginToolCallRegistry {
 
   run(args: RunPluginToolCallArgs): Promise<ToolCallResponse> {
     const controller = new AbortController();
-    let detachWith: (response: ToolCallResponse) => void = () => undefined;
+    let detachWith: (response: ToolCallResponse) => boolean = () => false;
     let abandon: (by: PluginToolCallAbandonment, reason: string) => void = () =>
       undefined;
     const tracked: TrackedPluginToolCall = {
@@ -108,10 +107,11 @@ export class PluginToolCallRegistry {
         settle(failedToolCallResponse(args.toolName, args.roundTrip.reason));
       };
       detachWith = (response) => {
-        if (settled || detached || controller.signal.aborted) return;
+        if (settled || detached || controller.signal.aborted) return false;
         detached = true;
         args.roundTrip.removeEventListener("abort", abortRoundTrip);
         resolve(response);
+        return true;
       };
 
       const deliverDetached = (

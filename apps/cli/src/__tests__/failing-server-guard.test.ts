@@ -33,6 +33,17 @@ vi.mock("node:readline/promises", () => ({
     close: vi.fn(),
   })),
 }));
+// VK EXPERIMENTAL: avoid touching macOS Keychain during offline CLI guard tests.
+vi.mock("../vk-owner-key.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../vk-owner-key.js")>()),
+  loadOwnerKey: vi.fn(() => null),
+  createOwnerKey: vi.fn(() => ({
+    privateKey: "test-private",
+    publicKey: "test-public",
+    keyId: "vk_test_key",
+  })),
+  ownerSignatureHeaders: vi.fn(() => null),
+}));
 
 import { CORE_COMMAND_GROUPS } from "../command-groups.js";
 
@@ -96,6 +107,7 @@ const ARGUMENTS_BY_COMMAND: Record<string, readonly string[]> = {
   ],
   "environment update": [IDS.environment, "--name", "x"],
   "machine set": [IDS.host, "--kind", "server"],
+  "owner pair": ["--code", "TEST-CODE", "--no-login"],
   "plugin install": ["path:/tmp/x", "--yes"],
   "plugin publish": ["x", "--check", "--offline"],
   "terminal close": [IDS.terminal, "--if-clean"],
@@ -138,6 +150,11 @@ const COMMANDS_THAT_NEED_NO_SERVER = new Map([
     "consumes a local bootstrap bundle before it calls the server",
   ],
   ["machine join-code", "retired; it only says which command replaced it"],
+  ["owner init", "creates a local owner key without calling the server"],
+  ["owner login", "signs a local ticket URL without calling the server"],
+  ["owner pairing-code", "writes a local pairing code into the hub data directory"],
+  ["owner remove-key", "edits the local hub data directory"],
+  ["owner revoke", "edits the local hub data directory"],
   ["plugin build", "compiles a local plugin directory"],
   ["plugin dev", "watches a local plugin directory before it calls the server"],
   ["plugin migrate", "rewrites a local plugin directory"],

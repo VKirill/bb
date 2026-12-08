@@ -23,7 +23,7 @@ async function seedWithMetadata(
   harness: TestAppHarness,
   hostId: string,
   metadata: Record<string, unknown> | null,
-  providerId = "acp-cursor",
+  providerId = "acp-grok",
 ) {
   seedHostSession(harness.deps, { id: hostId });
   const workspacePath = path.join(harness.config.dataDir, `${hostId}-ws`);

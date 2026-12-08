@@ -109,6 +109,7 @@ if (!existsSync(mark)) {
       },
       start: () =>
         started.startThread({
+          additionalWorkspaceWriteRoots: [],
           bridgeLaunch,
           environmentId: "env-1",
           projectId: "p1",

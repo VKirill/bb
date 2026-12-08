@@ -1,7 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { upsertPluginSchedule } from "@bb/db";
+import { and, eq } from "drizzle-orm";
+import { pluginSchedules } from "@bb/db";
 import {
   createTestAppHarness,
   type TestAppHarness,
@@ -240,13 +241,24 @@ describe("VK drain on reload and shutdown", () => {
     await writeV2();
     const reloading = harness.pluginService.reload("drainer");
     await started;
-    upsertPluginSchedule(harness.deps.db, { pluginId: "drainer", name: "tick", cron: "0 0 1 1 *", nextRunAt: 1 });
+    harness.deps.db
+      .update(pluginSchedules)
+      .set({ nextRunAt: 1 })
+      .where(
+        and(
+          eq(pluginSchedules.pluginId, "drainer"),
+          eq(pluginSchedules.name, "tick"),
+        ),
+      )
+      .run();
     await harness.pluginService.dueScheduleSweep(Date.now()).run({ db: harness.deps.db, logger: harness.deps.logger }, Date.now());
     expect(events().filter((event) => event.schedule)).toEqual([]);
     release();
     await reloading;
     await harness.pluginService.dueScheduleSweep(Date.now()).run({ db: harness.deps.db, logger: harness.deps.logger }, Date.now());
-    expect(events().filter((event) => event.schedule)).toEqual([{ v: "v2", schedule: true }]);
+    await vi.waitFor(() =>
+      expect(events().filter((event) => event.schedule)).toEqual([{ v: "v2", schedule: true }]),
+    );
   });
 
   it("runs the shutdown drain when the server stops the plugin", async () => {

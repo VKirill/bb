@@ -23,7 +23,11 @@ describe("vkDetachToolCall", () => {
     expect(detached).toBe(true);
     expect(onDetachedResult).not.toHaveBeenCalled();
     work.resolve(text("errand done"));
-    await vi.waitFor(() => expect(onDetachedResult).toHaveBeenCalledWith(text("errand done")));
+    await vi.waitFor(() =>
+      expect(onDetachedResult).toHaveBeenCalledWith(
+        expect.objectContaining({ response: text("errand done") }),
+      ),
+    );
     expect(registry.size).toBe(0);
   });
 
