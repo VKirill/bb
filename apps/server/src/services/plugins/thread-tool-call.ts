@@ -6,6 +6,8 @@ import {
 } from "./plugin-agent-contributions.js";
 import { deliverDetachedToolResult } from "./detached-tool-result-delivery.js";
 import { requirePluginToolCallRegistry } from "./plugin-tool-calls.js";
+// VK EXPERIMENTAL: the calling plugin's own thread metadata inside the tool's ctx.
+import { vkToolContextPluginMetadata } from "../../internal/vk-tool-ctx-metadata.js";
 
 interface RunThreadPluginToolCallArgs {
   arguments: unknown;
@@ -37,6 +39,11 @@ export function runThreadPluginToolCall(
           threadId: thread.id,
           projectId: thread.projectId,
           signal,
+          // VK EXPERIMENTAL
+          experimental_vkPluginMetadata: vkToolContextPluginMetadata(deps, {
+            threadId: thread.id,
+            pluginId: pluginTool.pluginId,
+          }),
         },
       }),
     onDetachedResult: ({ response, wakeIdleThread, dispatch }) =>

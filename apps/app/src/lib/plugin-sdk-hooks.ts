@@ -20,6 +20,7 @@ import {
 } from "@tanstack/react-query";
 import type {
   ComposerView,
+  ExperimentalComposerSelectionSnapshot,
   PluginComposerApi,
   PluginComposerScope,
   PluginComposerTextEffect,
@@ -43,6 +44,7 @@ import {
 import {
   composerScopeIdentity,
   useOptionalPluginComposerView,
+  useOptionalPluginComposerSelection,
   usePluginComposerHost,
   usePluginComposerHostDraft,
   type PluginComposerHost,
@@ -580,6 +582,24 @@ export function useComposerView(): ComposerView {
   return providedView ?? fallback;
 }
 
+function useComposerSelection(): ExperimentalComposerSelectionSnapshot {
+  const selection = useOptionalPluginComposerSelection();
+  const view = useComposerView();
+  if (selection !== undefined) return selection;
+  return {
+    status: "unsupported",
+    scope: view.scope,
+    reason:
+      view.scope.kind === "new-thread"
+        ? "native-selection-unavailable"
+        : view.scope.kind === "thread"
+          ? "existing-thread"
+          : view.scope.kind,
+  };
+}
+
+export { useComposerSelection as experimental_useComposerSelection };
+
 export function useComposer(): PluginComposerApi {
   const pluginId = usePluginId();
   const slotOwnershipRegistry = useContext(PluginSlotOwnershipContext);
@@ -628,6 +648,12 @@ export function useComposer(): PluginComposerApi {
   );
   const textEffectKey = composerHost?.textEffectKey ?? routeDraft.storageKey;
   useComposerEditorBridge(textEffectKey);
+  // VK EXPERIMENTAL: a slot's dispatch data goes away with the slot.
+  const vkSetDispatchData = composerHost?.vkSetDispatchData;
+  useEffect(
+    () => () => vkSetDispatchData?.(pluginId, null),
+    [vkSetDispatchData, pluginId],
+  );
 
   const scope = useFallbackComposerScope(composerHost?.scope);
   const scopeOwnershipKey = [

@@ -15,6 +15,8 @@ import {
 import { isMachineRequest } from "../request-access.js";
 import {
   countProjectSources,
+  createVkHiddenProject,
+  filterVisibleVkProjects,
   findOrCreateProjectByLocalPathSource,
   getPersonalProject,
   getProjectExecutionDefaults,
@@ -181,13 +183,18 @@ function buildProjectResponses(
 
 interface ProjectListOptions {
   includePersonal: boolean;
+  includeHidden?: boolean; // VK EXPERIMENTAL (hidden-projects)
 }
 
 function listDiscoverableProjects(
   deps: AppDeps,
   options: ProjectListOptions,
 ): ProjectResponseProjectFields[] {
-  const projects = listPublicProjects(deps.db);
+  const allPublic = listPublicProjects(deps.db);
+  // VK EXPERIMENTAL (hidden-projects): hide plugin-owned projects unless includeHidden is requested.
+  const projects = options.includeHidden
+    ? allPublic
+    : filterVisibleVkProjects(deps.db, allPublic);
   if (!options.includePersonal) {
     return projects;
   }
@@ -294,7 +301,11 @@ function buildSidebarBootstrapResponse(
       "Personal project is not initialized",
     );
   }
-  const publicProjects = listPublicProjects(deps.db);
+  // VK EXPERIMENTAL (hidden-projects): exclude hidden plugin-owned projects from sidebar bootstrap.
+  const publicProjects = filterVisibleVkProjects(
+    deps.db,
+    listPublicProjects(deps.db),
+  );
   if (query.view === "compact") {
     const { rows, nextCursor } = readSidebarThreadPage(deps, {
       limit: query.limit,
@@ -477,6 +488,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     const includes = parseProjectListIncludes(query);
     const options: ProjectListOptions = {
       includePersonal: query.includePersonal === "true",
+      includeHidden: query.includeHidden === "true", // VK EXPERIMENTAL (hidden-projects)
     };
     if (includes.has("threads")) {
       return context.json(buildProjectsWithThreadsResponse(deps, options));
@@ -501,6 +513,41 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       assertPathMatchesHostPlatform(deps, source);
     }
     const existingProject = getPublicProjectByLocalPathSource(deps.db, source);
+    // VK EXPERIMENTAL (hidden-projects): never reuse or hide an existing project at the same path.
+    if (payload.experimental_vkHidden === true) {
+      if (existingProject) {
+        throw new ApiError(
+          409,
+          "vk_hidden_project_path_conflict",
+          "A project already exists at this folder path.",
+        );
+      }
+      const gitRemoteUrl = await inspectProjectGitRemoteBestEffort(deps, source);
+      const created = createVkHiddenProject(deps.db, deps.hub, {
+        name: payload.name,
+        source,
+        originPluginId: payload.experimental_vkOriginPluginId ?? null,
+      });
+      if (created.kind === "path_conflict") {
+        throw new ApiError(
+          409,
+          "vk_hidden_project_path_conflict",
+          "A project already exists at this folder path.",
+        );
+      }
+      if (gitRemoteUrl !== null) {
+        setProjectGitRemoteUrlIfMissing(
+          deps.db,
+          deps.hub,
+          created.project.id,
+          gitRemoteUrl,
+        );
+      }
+      return context.json(
+        buildProjectResponses(deps, created.project.id)[0],
+        201,
+      );
+    }
     if (existingProject) {
       return context.json(
         buildProjectResponses(deps, existingProject.id)[0],

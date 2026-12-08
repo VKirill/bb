@@ -47,11 +47,26 @@ import {
 } from "./model-load-error-message";
 import type { ModelNavRow, MoreModelsOpenedBy } from "./ModelReasoningPicker";
 import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
+import type { VkFavoriteCopy } from "./vk-favorite-models";
+import { vkModelLeafLabel } from "./vk-model-groups";
 
 const MENU_ROW_FOCUS_VISIBLE_CLASS =
   "focus-visible:bg-state-hover focus-visible:text-foreground";
 
 const REASONING_PLACEHOLDER_KEYS = ["low", "medium", "high"] as const;
+
+/** VK EXPERIMENTAL: favorite models and accordion groups. */
+export interface VkModelMenuProps {
+  favoritesEnabled: boolean;
+  favoriteCopy: VkFavoriteCopy;
+  isFavorite: (model: string) => boolean;
+  onToggleFavorite: (model: string) => void;
+  onToggleGroup: (groupId: string) => void;
+  hideModelLabel: boolean;
+}
+
+// VK EXPERIMENTAL: a fixed list height, about six models, then scroll.
+const MODEL_PICKER_LIST_HEIGHT_CLASS_NAME = "h-52 shrink-0";
 
 export interface ModelReasoningMenuProps {
   listRef: RefObject<HTMLDivElement | null>;
@@ -88,6 +103,7 @@ export interface ModelReasoningMenuProps {
   agentSections: readonly SessionOptionMenuSection[];
   onAgentOptionChange: (optionId: string, value: SessionOptionChoice) => void;
   onStartHandoff: (() => void) | null;
+  vk?: VkModelMenuProps;
 }
 
 export function ModelReasoningMenu({
@@ -125,8 +141,8 @@ export function ModelReasoningMenu({
   agentSections,
   onAgentOptionChange,
   onStartHandoff,
+  vk,
 }: ModelReasoningMenuProps) {
-  const isCompactViewport = useIsCompactViewport();
   const brandPrefix = provider?.brandPrefix;
   const singleServiceTier =
     serviceTierOptions.length === 1 ? serviceTierOptions[0] : undefined;
@@ -149,11 +165,11 @@ export function ModelReasoningMenu({
           id={listboxId}
           aria-label={listboxId ? "Models" : undefined}
           className={cn(
-            "min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 pb-1 pt-0",
-            !isCompactViewport && "max-h-64",
+            "min-h-0 overflow-y-auto overscroll-contain px-1 pb-1 pt-0",
+            MODEL_PICKER_LIST_HEIGHT_CLASS_NAME,
           )}
         >
-          {isShowingModelError ? null : (
+          {isShowingModelError || vk?.hideModelLabel ? null : (
             <MenuSectionLabel>Model</MenuSectionLabel>
           )}
           {modelIsLoading ? (
@@ -179,6 +195,30 @@ export function ModelReasoningMenu({
                       modelValue={modelValue}
                       options={moreModelOptions}
                       onSelect={onModelSelect}
+                      vk={vk}
+                    />
+                  );
+                }
+                if (row.kind === "section") {
+                  return (
+                    <MenuSectionLabel key={`section-${row.id}`}>
+                      {row.id === "favorites"
+                        ? vk?.favoriteCopy.favorites
+                        : vk?.favoriteCopy.all}
+                    </MenuSectionLabel>
+                  );
+                }
+                if (row.kind === "group") {
+                  return (
+                    <ProviderGroupRow
+                      key={`group-${row.id}`}
+                      id={domId}
+                      label={row.label}
+                      count={row.count}
+                      expanded={row.expanded}
+                      depth={row.depth}
+                      isActive={active}
+                      onToggle={() => vk?.onToggleGroup(row.id)}
                     />
                   );
                 }
@@ -194,17 +234,28 @@ export function ModelReasoningMenu({
                   );
                 }
                 const option = row.option;
+                const strippedLabel = stripModelBrandPrefix(
+                  option.label,
+                  brandPrefix,
+                );
                 return (
                   <MenuRowButton
-                    key={option.value}
+                    key={`${row.list ?? "all"}:${option.value}`}
                     id={domId}
                     role={listboxId ? "option" : undefined}
                     isActive={active}
-                    label={stripModelBrandPrefix(option.label, brandPrefix)}
+                    inset={row.inset}
+                    deepInset={(row.depth ?? 0) > 1}
+                    label={
+                      row.inset
+                        ? vkModelLeafLabel(strippedLabel, row.depth ?? 1)
+                        : strippedLabel
+                    }
                     qualifier={option.routeProviderId}
                     selected={!isPreviewing && option.value === modelValue}
                     disabled={selectionBlocked || option.disabled === true}
                     disabledReason={option.disabledReason}
+                    {...vkFavoriteRowProps(vk, option.value)}
                     onClick={() => onModelSelect(option.value)}
                   />
                 );
@@ -508,6 +559,76 @@ function MenuSectionLabel({
   );
 }
 
+function ProviderGroupRow({
+  label,
+  count,
+  expanded,
+  onToggle,
+  isActive,
+  id,
+  depth = 0,
+}: {
+  label: string;
+  count: number;
+  expanded: boolean;
+  onToggle: () => void;
+  isActive?: boolean;
+  id?: string;
+  depth?: number;
+}) {
+  const { hoverProps } = useMenuItemHover();
+  const isCompactViewport = useIsCompactViewport();
+  return (
+    <button
+      type="button"
+      id={id}
+      onClick={onToggle}
+      aria-expanded={expanded}
+      className={cn(
+        "relative mt-0.5 flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+        LIST_HOVER_TRANSITION,
+        MENU_ITEM_LAST_HOVERED_CLASS,
+        isActive && "bg-state-active",
+        isCompactViewport ? "py-2" : "py-1.5",
+        depth > 0 && "mt-0 pl-7",
+      )}
+      {...hoverProps}
+    >
+      <Icon
+        name="ChevronRight"
+        className={cn(
+          "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+          expanded && "rotate-90 text-foreground",
+        )}
+      />
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate text-left",
+          depth === 0 && "font-medium",
+        )}
+      >
+        {label}
+      </span>
+      <span className="shrink-0 tabular-nums text-muted-foreground">
+        {count}
+      </span>
+    </button>
+  );
+}
+
+export function vkFavoriteRowProps(
+  vk: VkModelMenuProps | undefined,
+  model: string,
+) {
+  if (!vk?.favoritesEnabled) return {};
+  return {
+    favorite: vk.isFavorite(model),
+    favoriteAddLabel: vk.favoriteCopy.add,
+    favoriteRemoveLabel: vk.favoriteCopy.remove,
+    onToggleFavorite: () => vk.onToggleFavorite(model),
+  };
+}
+
 function MoreModelsToggleRow({
   expanded,
   onToggle,
@@ -555,6 +676,7 @@ function MoreModelsSubmenu({
   modelValue,
   options,
   onSelect,
+  vk,
 }: {
   id: string;
   isActive: boolean;
@@ -565,6 +687,7 @@ function MoreModelsSubmenu({
   modelValue: string;
   options: readonly ModelPickerOption[];
   onSelect: (value: string) => void;
+  vk?: VkModelMenuProps;
 }) {
   const { isLastHovered, hoverProps } = useMenuItemHover();
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -678,8 +801,11 @@ function MoreModelsSubmenu({
             return;
           }
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          // VK EXPERIMENTAL: skip the favorite star (tabIndex -1) beside each row.
           const items = Array.from(
-            event.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
+            event.currentTarget.querySelectorAll<HTMLButtonElement>(
+              'button:not([tabindex="-1"])',
+            ),
           );
           if (items.length === 0) return;
           event.preventDefault();
@@ -703,6 +829,7 @@ function MoreModelsSubmenu({
               label={stripModelBrandPrefix(option.label, activeBrandPrefix)}
               qualifier={option.routeProviderId}
               selected={!isPreviewing && option.value === modelValue}
+              {...vkFavoriteRowProps(vk, option.value)}
               onClick={() => onSelect(option.value)}
             />
           ))}
@@ -722,6 +849,12 @@ function MenuRowButton({
   isActive,
   id,
   role,
+  favorite = false,
+  favoriteAddLabel,
+  favoriteRemoveLabel,
+  onToggleFavorite,
+  inset = false,
+  deepInset = false,
 }: {
   label: string;
   qualifier?: string;
@@ -732,53 +865,94 @@ function MenuRowButton({
   isActive?: boolean;
   id?: string;
   role?: React.AriaRole;
+  favorite?: boolean;
+  favoriteAddLabel?: string;
+  favoriteRemoveLabel?: string;
+  onToggleFavorite?: () => void;
+  inset?: boolean;
+  /** VK EXPERIMENTAL: a model inside a subgroup. */
+  deepInset?: boolean;
 }) {
   const { hoverProps } = useMenuItemHover();
   const { base, tag } = splitModelLabelTag(label);
+  const rowClassName = cn(
+    "relative flex w-full cursor-default select-none items-center justify-between gap-1 rounded-sm px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+    LIST_HOVER_TRANSITION,
+    MENU_ITEM_LAST_HOVERED_CLASS,
+    isActive && "bg-state-active",
+    disabled && "cursor-not-allowed opacity-60",
+    // Upstream MENU_ROW_FOCUS_VISIBLE_CLASS, moved to the wrapper: the inner button holds focus.
+    "has-[button:focus-visible]:bg-state-hover has-[button:focus-visible]:text-foreground",
+    "py-[0.3125rem] max-md:pointer-coarse:py-2",
+    inset && (deepInset ? "pl-12" : "pl-7"),
+  );
   return (
-    <button
-      type="button"
-      id={id}
-      role={role}
-      disabled={disabled}
-      aria-selected={role === "option" ? Boolean(isActive) : undefined}
-      onClick={onClick}
-      className={cn(
-        "relative flex w-full cursor-default select-none items-center justify-between gap-3 rounded-sm px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
-        LIST_HOVER_TRANSITION,
-        MENU_ITEM_LAST_HOVERED_CLASS,
-        MENU_ROW_FOCUS_VISIBLE_CLASS,
-        isActive && "bg-state-active",
-        disabled && "cursor-not-allowed opacity-60",
-        "py-[0.3125rem] max-md:pointer-coarse:py-2",
-      )}
-      {...hoverProps}
+    <div
+      className={rowClassName}
+      data-last-hovered={hoverProps["data-last-hovered"]}
     >
-      <span
-        className="truncate"
-        title={
-          disabledReason ?? (qualifier ? `${label} · ${qualifier}` : label)
-        }
+      <button
+        type="button"
+        id={id}
+        role={role}
+        disabled={disabled}
+        aria-selected={role === "option" ? Boolean(isActive) : undefined}
+        onClick={onClick}
+        className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left outline-none"
+        {...hoverProps}
       >
-        {base}
-        {tag ? (
-          <span className="ml-1.5 text-subtle-foreground">{tag}</span>
-        ) : null}
-        {qualifier ? (
-          <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
-        ) : null}
-      </span>
-      <span className="flex shrink-0 items-center gap-1.5">
-        <Icon
-          name="Check"
+        <span
+          className="truncate"
+          title={
+            disabledReason ?? (qualifier ? `${label} · ${qualifier}` : label)
+          }
+        >
+          {base}
+          {tag ? (
+            <span className="ml-1.5 text-subtle-foreground">{tag}</span>
+          ) : null}
+          {qualifier ? (
+            <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
+          ) : null}
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5">
+          <Icon
+            name="Check"
+            className={cn(
+              COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+              "text-subtle-foreground",
+              selected ? "opacity-100" : "opacity-0",
+            )}
+          />
+        </span>
+      </button>
+      {onToggleFavorite ? (
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={disabled}
+          aria-label={favorite ? favoriteRemoveLabel : favoriteAddLabel}
+          aria-pressed={favorite}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onToggleFavorite();
+          }}
           className={cn(
-            COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
-            "text-subtle-foreground",
-            selected ? "opacity-100" : "opacity-0",
+            "shrink-0 rounded-sm p-0.5 text-muted-foreground outline-none hover:text-foreground",
+            favorite && "text-foreground",
           )}
-        />
-      </span>
-    </button>
+        >
+          <Icon
+            name="Star"
+            className={cn(
+              COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+              favorite && "fill-current",
+            )}
+          />
+        </button>
+      ) : null}
+    </div>
   );
 }
 

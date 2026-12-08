@@ -26,6 +26,7 @@ import {
   searchDeferredTools,
   type BridgeToolListing,
 } from "./deferred-tools.js";
+import { vkCursorSafeMcpInputSchema } from "../vk-cursor-mcp-schema.js";
 
 export const ACP_BRIDGE_MCP_SERVER_NAME = "bb-bridge";
 
@@ -330,7 +331,7 @@ async function handleRequest(
         tools: env.listing.listed.map((tool) => ({
           name: tool.name,
           description: tool.description,
-          inputSchema: tool.inputSchema,
+          inputSchema: vkCursorSafeMcpInputSchema(tool.inputSchema),
         })),
       });
       return;

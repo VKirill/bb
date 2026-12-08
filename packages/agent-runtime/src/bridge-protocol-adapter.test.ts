@@ -1,4 +1,4 @@
-import type { ThreadEvent } from "@bb/domain";
+import type { JsonObject, ThreadEvent } from "@bb/domain";
 import { describe, expect, it, vi } from "vitest";
 import { createBridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
 import type { ProviderExecutionContext } from "./provider-adapter.js";
@@ -727,5 +727,171 @@ describe("deferred text flush", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("required resource bridge gate", () => {
+  function policyAdapter(id = "claude-code") {
+    return createBridgeProtocolAdapter({
+      id,
+      capabilities: {
+        supportsThreadArchive: false,
+        supportsThreadRename: false,
+        supportsServiceTier: false,
+        fork: "checkpoint",
+        permissionModes: ["full"],
+      },
+      process: { command: "node", args: ["unused"] },
+    });
+  }
+  const requiredOptions = {
+    ...fullModeOptions,
+    providerOptions: {
+      vkRequiredSessionPolicy: 1,
+      vkSessionPolicy: {
+        version: 1,
+        required: true,
+        skills: { mode: "allow", names: [] },
+      },
+    },
+  };
+  it.each(["thread/start", "thread/resume"] as const)(
+    "does not construct a %s request for an old bridge",
+    (type) => {
+      const adapter = policyAdapter();
+      completeHandshake(adapter, {});
+      expect(() =>
+        adapter.buildCommandPlan({
+          type,
+          threadId: "required",
+          providerThreadId: "resume",
+          cwd: "/tmp",
+          instructionMode: "append",
+          options: requiredOptions,
+        }),
+      ).toThrow("bridge_unsupported");
+    },
+  );
+  it("checks the actual fallback provider even when its bridge advertises enforcement", () => {
+    const adapter = policyAdapter("acp-cursor");
+    completeHandshake(adapter, { experimental_vkRequiredSessionPolicy: 1 });
+    expect(() =>
+      adapter.buildCommandPlan({
+        type: "thread/start",
+        threadId: "required",
+        cwd: "/tmp",
+        instructionMode: "append",
+        options: {
+          ...fullModeOptions,
+          providerOptions: {
+            vkRequiredSessionPolicy: 1,
+            vkSessionPolicy: {
+              version: 1,
+              required: true,
+              projectInstructions: false,
+            },
+          },
+        },
+      }),
+    ).toThrow("unsupported_cursor");
+  });
+  it("requires the bridge handshake for OpenCode v2 and refuses what OpenCode cannot narrow per session", () => {
+    const required = {
+      vkRequiredSessionPolicy: 1,
+      vkSessionPolicy: {
+        version: 1,
+        required: true,
+        bbSkillsDenied: ["x"],
+        skills: { mode: "allow", names: ["alpha"] },
+        mcpServers: { mode: "allow", names: ["bb-bridge"] },
+      },
+    } as JsonObject;
+    const planWith = (adapter: ReturnType<typeof policyAdapter>) => (providerOptions: JsonObject) =>
+      adapter.buildCommandPlan({
+        type: "thread/start",
+        threadId: "required",
+        cwd: "/tmp",
+        instructionMode: "append",
+        options: { ...fullModeOptions, providerOptions },
+      });
+    // A bridge that never declared the handshake (OpenCode bridge before vk.3) fails closed.
+    const undeclared = policyAdapter("opencode2");
+    completeHandshake(undeclared, {});
+    expect(() => planWith(undeclared)(required)).toThrow("bridge_unsupported");
+    // A bridge that declares it gets skills and mcpServers.
+    const adapter = policyAdapter("opencode2");
+    completeHandshake(adapter, { experimental_vkRequiredSessionPolicy: 1 });
+    const plan = planWith(adapter);
+    expect(plan(required)).toMatchObject({ kind: "request" });
+    expect(() =>
+      plan({
+        vkRequiredSessionPolicy: 1,
+        vkSessionPolicy: {
+          version: 1,
+          required: true,
+          nativePlugins: { mode: "deny", names: ["x"] },
+        },
+      }),
+    ).toThrow("unsupported_opencode2_nativePlugins");
+    expect(() =>
+      plan({
+        vkRequiredSessionPolicy: 1,
+        vkSessionPolicy: { version: 1, required: true, projectInstructions: false },
+      }),
+    ).toThrow("unsupported_opencode2_projectInstructions");
+  });
+  it("passes an unchanged empty allowlist only after a matching handshake", () => {
+    const adapter = policyAdapter();
+    completeHandshake(adapter, { experimental_vkRequiredSessionPolicy: 1 });
+    expect(
+      adapter.buildCommandPlan({
+        type: "thread/start",
+        threadId: "required",
+        cwd: "/tmp",
+        instructionMode: "append",
+        options: requiredOptions,
+      }),
+    ).toMatchObject({
+      kind: "request",
+      params: { options: { providerOptions: requiredOptions.providerOptions } },
+    });
+  });
+  it("rejects missing required payload before any thread request", () => {
+    const adapter = policyAdapter();
+    completeHandshake(adapter, { experimental_vkRequiredSessionPolicy: 1 });
+    expect(() =>
+      adapter.buildCommandPlan({
+        type: "thread/start",
+        threadId: "required",
+        cwd: "/tmp",
+        instructionMode: "append",
+        options: {
+          ...fullModeOptions,
+          providerOptions: { vkRequiredSessionPolicy: 1 },
+        },
+      }),
+    ).toThrow("dropped");
+  });
+  it("rejects a required payload whose independent marker was dropped", () => {
+    const adapter = policyAdapter();
+    completeHandshake(adapter, { experimental_vkRequiredSessionPolicy: 1 });
+    expect(() =>
+      adapter.buildCommandPlan({
+        type: "thread/start",
+        threadId: "required",
+        cwd: "/tmp",
+        instructionMode: "append",
+        options: {
+          ...fullModeOptions,
+          providerOptions: {
+            vkSessionPolicy: {
+              version: 1,
+              required: true,
+              skills: { mode: "allow", names: [] },
+            },
+          },
+        },
+      }),
+    ).toThrow("marker_dropped");
   });
 });

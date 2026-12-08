@@ -1,5 +1,13 @@
-import type { PluginHookHandler, PluginHookName } from "@get-bb/plugin-sdk";
+import type {
+  ExperimentalVkHookPolicy,
+  PluginHookHandler,
+  PluginHookName,
+} from "@get-bb/plugin-sdk";
 import { errorMessage } from "../lib/error-log-fields.js";
+import type {
+  VkDirectoryMoveCapability,
+  VkDirectoryMoveInput,
+} from "./vk-directory-move.js";
 
 /** One plugin's handler for one hook. */
 export interface PluginHookRegistration<K extends PluginHookName> {
@@ -73,6 +81,22 @@ export interface PluginHookProvider {
    * had the chance to register its hooks.
    */
   isLoadingPlugins(): boolean;
+  /** VK EXPERIMENTAL: the `vk.hookPolicy` a plugin declared, if any. */
+  vkHookPolicy?(pluginId: string): ExperimentalVkHookPolicy | undefined;
+  /** VK EXPERIMENTAL: whether any running plugin declares `vk.rpcCallerPolicy`. */
+  vkRpcCallerPolicyAny?(): boolean;
+  /**
+   * VK EXPERIMENTAL: holds until a draining plugin's new instance is live (bounded by its declared drain
+   * timeout, reported back as `timeoutMs`). Undefined when the plugin is not draining, which is always the case without `vk.lifecycle.drain`.
+   */
+  vkAwaitDrain?(
+    pluginId: string,
+  ): Promise<{ ready: boolean; timeoutMs: number } | undefined>;
+  vkDirectoryMoveCapability?(): VkDirectoryMoveCapability;
+  invokeVkDirectoryMove?(
+    input: VkDirectoryMoveInput,
+    signal?: AbortSignal,
+  ): Promise<PluginHookInvocation<unknown>>;
 }
 
 /**

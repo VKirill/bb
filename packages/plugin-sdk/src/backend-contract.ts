@@ -1,3 +1,14 @@
+// VK EXPERIMENTAL: options and context of isolated plugin schedules.
+import type {
+  ExperimentalVkScheduleHandler,
+  ExperimentalVkScheduleOptions,
+} from "./vk-schedule-options.js";
+import type { VK_REQUIRED_SESSION_POLICY_CAPABILITY } from "@bb/domain/vk-session-policy";
+import type { ExperimentalVkThreadKeys } from "./vk-thread-keys.js";
+import type { ExperimentalVkThreadInstructionsMethods } from "./vk-thread-instructions.js"; // VK EXPERIMENTAL
+import type { ExperimentalVkRequiredSessionPolicyInspectionMethods } from "./vk-required-session-policy-inspection.js";
+import type { PluginVkApi } from "./vk-hook-policy.js"; // VK EXPERIMENTAL
+import type { ExperimentalVkRpcCaller } from "./vk-rpc-caller.js"; // VK EXPERIMENTAL
 import type {
   EnvironmentRemoval,
   Environment,
@@ -22,6 +33,16 @@ import type Database from "better-sqlite3";
 import type { Context } from "hono";
 import type * as z from "zod";
 import type { ProviderFork } from "@bb/domain/provider-fork";
+import type {
+  VkContextContribution,
+  VkSessionPolicy,
+} from "@bb/domain/vk-session-policy";
+// VK EXPERIMENTAL: re-exported so a plugin can type its session policy.
+export type {
+  VkContextContribution,
+  VkPolicyFilter,
+  VkSessionPolicy,
+} from "@bb/domain/vk-session-policy";
 import type {
   BbSdk,
   EnvironmentCreateArgs,
@@ -354,7 +375,9 @@ export interface PluginThreadEventPayloads {
   "thread.active": { thread: ThreadResponse };
   /** Fired when a thread transitions into `idle`. `lastAssistantText` is
    * assembled the same way GET /threads/:id/output is. */
-  "thread.idle": { thread: ThreadResponse; lastAssistantText: string | null };
+  "thread.idle": { thread: ThreadResponse; lastAssistantText: string | null;
+    /** VK EXPERIMENTAL: the latest `turn/completed` behind this idle — its turn id and whether it was a nested sub-agent turn; null when the thread never completed a turn. */
+    experimental_vkLastTurn?: { turnId: string | null; isSubAgent: boolean } | null };
   /** Fired when a thread transitions into `error`. `error` is the latest
    * system/error event message, when one exists. */
   "thread.failed": { thread: ThreadResponse; error: string | null };
@@ -1103,6 +1126,19 @@ export interface PluginBackground {
    * `bb plugin list`.
    */
   schedule(name: string, cron: string, fn: () => void | Promise<void>): void;
+  /**
+   * VK EXPERIMENTAL — present only in VK builds of bb, absent upstream.
+   * Feature-test it: `typeof bb.background.experimental_vkSchedule === "function"`.
+   * Like `schedule`, with options. `options` win over the package.json
+   * `vk.schedules.<name>` entry; `isolated: true` starts the run without
+   * holding the other schedules of the sweep.
+   */
+  experimental_vkSchedule?(
+    name: string,
+    cron: string,
+    fn: ExperimentalVkScheduleHandler,
+    options?: ExperimentalVkScheduleOptions,
+  ): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1161,8 @@ export interface PluginCliContext {
    * instance is reloaded, disabled or removed.
    */
   signal?: AbortSignal;
+  /** VK EXPERIMENTAL: set only for a plugin that declares `vk.rpcCallerPolicy`. */
+  experimental_vkCaller?: ExperimentalVkRpcCaller;
 }
 
 export type PluginInteractionCancelReason =
@@ -1276,6 +1314,13 @@ export interface PluginAgentToolContext {
    * When BB shuts down, it tells the agent the same when BB next starts.
    */
   signal: AbortSignal;
+  /**
+   * VK EXPERIMENTAL: the calling plugin's own `thread_plugin_metadata` for this
+   * thread, or null when the thread carries none. Same value as
+   * `bb.sdk.threads.getPluginMetadata({ threadId })` inside the tool, read once
+   * per call so tools do not have to round-trip the SDK.
+   */
+  experimental_vkPluginMetadata?: Record<string, unknown> | null;
 }
 
 /**
@@ -2013,6 +2058,53 @@ export interface PluginAgents {
       context: PluginAgentConfigurationContext,
     ) => readonly ExperimentalPluginMcpServer[] | null,
   ): void;
+  /**
+   * VK EXPERIMENTAL — present only in VK builds of bb, absent upstream.
+   * Feature-test it: `typeof bb.agents.experimental_vkSessionPolicy === "function"`.
+   *
+   * Register a resolver that narrows what one agent session loads: BB
+   * plugins, skills, provider-native MCP servers and provider-native CLI
+   * plugins. It runs with the same context (including this plugin's thread
+   * metadata) and at the same points as `configure` (thread.start /
+   * turn.submit). Return null to leave the session
+   * as bb builds it. When several plugins register, the first non-null answer
+   * in plugin id order wins. A throw, a malformed policy or a resolver slower
+   * than two seconds is logged and treated as null (fail open). One resolver
+   * per factory execution.
+   */
+  experimental_vkSessionPolicy?(
+    resolver: (
+      context: PluginAgentConfigurationContext,
+    ) => VkSessionPolicy | null | Promise<VkSessionPolicy | null>,
+  ): void;
+  experimental_vkRequiredSessionPolicy?(): typeof VK_REQUIRED_SESSION_POLICY_CAPABILITY;
+  experimental_vkCompiledMainAgent?(): {
+    persist: true;
+    bridgeAgentOptions: true;
+    requiredMarker: true;
+    snapshotDigest: true;
+    bridgeHandshakeVersion: 1;
+    providerIds: readonly ["claude-code"];
+  };
+  /**
+   * VK EXPERIMENTAL — what every running plugin contributes to agent
+   * sessions: instructions, agent tools and skills.
+   */
+  experimental_vkContextContributions?(): VkContextContribution[];
+  /**
+   * VK EXPERIMENTAL — present only in VK builds of bb, absent upstream.
+   * Feature-test it: `typeof bb.agents.experimental_vkDetachToolCall === "function"`.
+   *
+   * Call inside a tool's `execute` that starts long work: the model gets
+   * `text` (or a default notice) as the tool's answer at once, and the value
+   * `execute` eventually returns is delivered as a `tool-result-delivered`
+   * system message titled with the tool's `presentation.label.completed` —
+   * the path `bb.ui.requestInput` takes, without a form. Success steers a
+   * running turn or starts a new one; an `isError` result only steers. Thread
+   * stop/delete and plugin disposal drop the pending result. Returns false
+   * outside a tool call or after the call was aborted.
+   */
+  experimental_vkDetachToolCall?(text?: string): boolean;
 }
 
 /**
@@ -2217,6 +2309,8 @@ export interface PluginEvents {
 // ---------------------------------------------------------------------------
 
 export interface PluginServerApi {
+  /** VK extension: named lifecycle export runs before disable/removal, including while disabled. */
+  readonly experimental_vkPluginLifecycle?: true;
   /**
    * The operator-configured public app URL from `BB_APP_URL`, or `null` when
    * the operator has not configured one. This value is not bind-gated.
@@ -2433,7 +2527,30 @@ export type PluginBbSdk = Omit<BbSdk, "threads" | "environments"> & {
     | "getPluginMetadata"
     | "updatePluginMetadata"
     | "experimental_listPluginMetadata"
-  > & {
+  > &
+    // VK EXPERIMENTAL: experimental_vkSpawnKeyed, vkFindByKey, vkFindByPluginMetadata.
+    ExperimentalVkThreadKeys &
+    // VK EXPERIMENTAL: experimental_vkInspectRequiredSessionPolicies.
+    ExperimentalVkRequiredSessionPolicyInspectionMethods &
+    // VK EXPERIMENTAL: experimental_vkThreadInstructions.
+    ExperimentalVkThreadInstructionsMethods & {
+    /**
+     * VK EXPERIMENTAL — present only in VK builds of bb, absent upstream.
+     * Feature-test it: `typeof bb.sdk.threads.experimental_vkSystemNotice === "function"`.
+     *
+     * Queue `text` to a thread as bb's own system message
+     * (`initiator: "system"`, a `tool-result-delivered` row titled `label`)
+     * instead of `send`, which bb records as the user's words. Starts a turn
+     * when the thread is idle; `mode` "queue" (default) waits for a running
+     * turn to end, "steer" joins it. Resolves false when the thread is
+     * missing, deleted or archived.
+     */
+    experimental_vkSystemNotice?(args: {
+      threadId: string;
+      text: string;
+      label?: string;
+      mode?: "queue" | "steer";
+    }): Promise<boolean>;
     getPluginMetadata(
       args: Omit<ThreadPluginMetadataArgs, "pluginId"> & { pluginId?: string },
     ): Promise<ThreadPluginMetadataResult>;
@@ -2523,6 +2640,11 @@ export interface BbPluginApi {
    * Experimental: see docs/api_to_audit.md.
    */
   experimental_experiment(key: string): boolean;
+  /**
+   * VK EXPERIMENTAL: only on a core with the VK layer (undefined on stock BB); feature-test members before use.
+   * `startReason` and `afterDrain` describe this instance, `experimental_vkOnHookTimeout` reports hook timeouts.
+   */
+  readonly vk?: PluginVkApi;
   /**
    * The full BB SDK, bound to this server over loopback.
    * Bind-gated: reading this before the host binds the SDK throws. The real

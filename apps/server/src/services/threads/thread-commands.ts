@@ -6,6 +6,19 @@ import {
   hasStoredSpawnAgentToolCall,
 } from "@bb/db";
 import {
+  VK_SESSION_POLICY_PROVIDER_OPTION,
+  type VkRuntimeSessionPolicy,
+} from "@bb/domain/vk-session-policy";
+import {
+  VK_COMPILED_MAIN_AGENT_PROVIDER_OPTION,
+  type VkCompiledMainAgent,
+} from "@bb/domain/vk-compiled-main-agent";
+import {
+  VK_LAUNCH_TUNING_PROVIDER_OPTION,
+  type VkLaunchTuning,
+} from "@bb/domain/vk-launch-tuning"; // VK EXPERIMENTAL
+import { and, eq } from "drizzle-orm";
+import {
   PromptInput,
   PromptMode,
   PermissionEscalation,
@@ -46,6 +59,7 @@ import {
   type ExistingThreadExecutionInputRequest,
 } from "./thread-execution-plan.js";
 import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
+import { vkRecordThreadInstructions } from "./vk-thread-instructions.js"; // VK EXPERIMENTAL
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
@@ -141,6 +155,11 @@ interface RuntimeExecutionOptionsArgs {
   projectId: string;
   providerId: string;
   threadId: string;
+  /** VK EXPERIMENTAL: travels to the bridge as the `vkSessionPolicy` option. */
+  vkSessionPolicy?: VkRuntimeSessionPolicy | null;
+  vkCompiledMainAgent?: VkCompiledMainAgent | null;
+  /** VK EXPERIMENTAL: travels to the bridge as the `vkLaunchTuning` option. */
+  vkLaunchTuning?: VkLaunchTuning | null;
 }
 
 interface BuildExecutionOptionsArgs {
@@ -218,7 +237,7 @@ function toRuntimeExecutionOptions(
     input: args.input,
     providerId: args.providerId,
   });
-  const providerOptions =
+  const derivedProviderOptions =
     args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
       threadId: args.threadId,
       projectId: args.projectId,
@@ -256,6 +275,29 @@ function toRuntimeExecutionOptions(
     )
       ? args.execution.reasoningLevel
       : undefined;
+  let providerOptions = args.vkSessionPolicy
+    ? {
+        ...derivedProviderOptions,
+        [VK_SESSION_POLICY_PROVIDER_OPTION]: args.vkSessionPolicy,
+      }
+    : derivedProviderOptions;
+  if (args.vkSessionPolicy?.required) {
+    providerOptions = { ...providerOptions, vkRequiredSessionPolicy: 1 };
+  }
+  if (args.vkLaunchTuning) {
+    providerOptions = {
+      ...providerOptions,
+      [VK_LAUNCH_TUNING_PROVIDER_OPTION]: args.vkLaunchTuning,
+    };
+  }
+  if (args.vkCompiledMainAgent) {
+    if (args.providerId !== "claude-code")
+      throw new Error("vk_compiled_main_agent_unsupported_provider");
+    providerOptions = {
+      ...providerOptions,
+      [VK_COMPILED_MAIN_AGENT_PROVIDER_OPTION]: args.vkCompiledMainAgent,
+    };
+  }
   const base = {
     model: args.execution.model,
     serviceTier: args.execution.serviceTier,
@@ -339,6 +381,14 @@ export async function buildThreadStartCommand(
     environment: args.environment,
     model: args.execution.model,
   });
+  // VK EXPERIMENTAL (thread-instructions): the text this session starts with.
+  vkRecordThreadInstructions(deps, {
+    threadId: args.thread.id,
+    kind: "start",
+    providerId: args.providerId,
+    model: args.execution.model,
+    instructions: runtimeContext.instructions,
+  });
   const bridgeLaunch = requireBridgeLaunchForProviderId(deps, args.providerId);
   return {
     type: "thread.start",
@@ -367,6 +417,9 @@ export async function buildThreadStartCommand(
       projectId: args.projectId,
       providerId: args.providerId,
       threadId: args.thread.id,
+      vkSessionPolicy: runtimeContext.vkSessionPolicy,
+      vkCompiledMainAgent: runtimeContext.vkCompiledMainAgent,
+      vkLaunchTuning: runtimeContext.vkLaunchTuning,
     }),
     instructions: runtimeContext.instructions,
     additionalWorkspaceFolders: runtimeContext.additionalWorkspaceFolders,
@@ -408,6 +461,9 @@ function buildPreparedTurnSubmitCommandPayload(
       projectId: args.runtimeContext.projectId,
       providerId: args.runtimeContext.providerId,
       threadId: args.threadId,
+      vkSessionPolicy: args.runtimeContext.vkSessionPolicy,
+      vkCompiledMainAgent: args.runtimeContext.vkCompiledMainAgent,
+      vkLaunchTuning: args.runtimeContext.vkLaunchTuning,
     }),
     target: args.target,
     resumeContext: {
@@ -458,6 +514,14 @@ export async function prepareTurnSubmitCommandPayload(
     thread: args.thread,
     environment: args.environment,
     model: args.execution.model,
+  });
+  // VK EXPERIMENTAL (thread-instructions): a resumed session receives the turn's text.
+  vkRecordThreadInstructions(deps, {
+    threadId: args.thread.id,
+    kind: "turn",
+    providerId: runtimeContext.providerId,
+    model: args.execution.model,
+    instructions: runtimeContext.instructions,
   });
   return buildPreparedTurnSubmitCommandPayload({
     deps,

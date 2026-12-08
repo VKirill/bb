@@ -23,6 +23,7 @@ export const SETTINGS_NAV_SECTIONS = [
   { icon: "Plug02", id: "plugins", label: "Installed plugins" },
   { icon: "Puzzle", id: "marketplaces", label: "Plugin marketplaces" },
   { icon: "Beaker", id: "experiments", label: "Experiments" },
+  { icon: "Beaker", id: "vk-features", label: "Функции VK" }, // VK EXPERIMENTAL
   { icon: "MessageSquare", id: "community", label: "Help & community" },
   { icon: "Archive", id: "archived", label: "Archived threads" },
 ] as const satisfies readonly {

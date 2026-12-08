@@ -1,4 +1,5 @@
-import type { ComponentType } from "react";
+import { createElement, type ComponentType } from "react";
+import { experimental_THREAD_INFO_SECTION_GROUPS } from "../thread-info-groups.js";
 import { z } from "zod";
 import type {
   ExperimentalTabRegistration,
@@ -18,6 +19,8 @@ import type {
   PluginEnvironmentProviderInputsRegistration,
   PluginMachineProviderInputsRegistration,
   PluginFileOpenerRegistration,
+  PluginVkImageEditorRegistration,
+  PluginVkThreadInfoSectionProps,
   PluginHomepageSectionRegistration,
   PluginCommandRegistration,
   ExperimentalComposerCommandRegistration,
@@ -49,6 +52,7 @@ import type {
   ExperimentalThreadRailOutlineRegistration,
   ExperimentalThreadContextCardRowRegistration,
   ExperimentalThreadContextCardSectionRegistration,
+  ExperimentalThreadInfoProps,
   PluginThreadActionRegistration,
   ExperimentalPluginBrowserToolbarActionRegistration,
   ExperimentalSidebarHeaderProps,
@@ -639,6 +643,8 @@ export interface CollectedPluginAppRegistrations {
   threadActions: PluginThreadActionRegistration<unknown>[];
   browserToolbarActions: ExperimentalPluginBrowserToolbarActionRegistration[];
   fileOpeners: CollectedFileOpenerRegistration[];
+  /** VK EXPERIMENTAL */
+  vkImageEditors: PluginVkImageEditorRegistration[];
   sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
   diffRenderers: PluginDiffRendererRegistration[];
   composers: ExperimentalComposerRegistration[];
@@ -668,6 +674,33 @@ function requireOptionalOrder(
     throw new Error(`${kind}: "order" must be a finite number`);
   }
   return { order };
+}
+
+// VK EXPERIMENTAL: bb's own sections in the "changes" group use orders 10 and 20.
+const VK_THREAD_INFO_SECTION_ORDER = 30;
+
+/** VK EXPERIMENTAL: a VK Info section inside the labelled group it always had. */
+function vkTitledInfoSection(
+  id: string,
+  title: string,
+  Section: ComponentType<PluginVkThreadInfoSectionProps>,
+): ComponentType<ExperimentalThreadInfoProps> {
+  function VkThreadInfoSection({
+    threadId,
+    projectId,
+  }: ExperimentalThreadInfoProps) {
+    return createElement(
+      "div",
+      {
+        role: "group",
+        "aria-label": title,
+        className: "min-w-0",
+        "data-vk-thread-info-section": id,
+      },
+      createElement(Section, { threadId, projectId }),
+    );
+  }
+  return VkThreadInfoSection;
 }
 
 function collectTitledComponent<C>(
@@ -788,6 +821,7 @@ export function collectPluginAppRegistrations(
     threadActions: [],
     browserToolbarActions: [],
     fileOpeners: [],
+    vkImageEditors: [],
     sourceCodeRenderers: [],
     diffRenderers: [],
     composers: [],
@@ -834,6 +868,7 @@ export function collectPluginAppRegistrations(
     threadAction: new Set<string>(),
     browserToolbarAction: new Set<string>(),
     fileOpener: new Set<string>(),
+    vkImageEditor: new Set<string>(),
     sourceCodeRenderer: new Set<string>(),
     diffRenderer: new Set<string>(),
     composer: new Set<string>(),
@@ -1612,6 +1647,31 @@ export function collectPluginAppRegistrations(
           extensions,
           filenames,
           component: requireComponent(kind, registration.component),
+        });
+      },
+      // VK EXPERIMENTAL: image editor inside BB's image preview.
+      experimental_vkImageEditor(registration) {
+        collected.vkImageEditors.push(
+          collectTitledComponent(
+            "slots.experimental_vkImageEditor",
+            seenIds.vkImageEditor,
+            registration,
+          ),
+        );
+      },
+      // VK EXPERIMENTAL: since 0.47 an alias of bb's own Info section slot,
+      // placed after the uncommitted changes and before thread storage.
+      experimental_vkThreadInfoSection(registration) {
+        const { id, title, component } = collectTitledComponent(
+          "slots.experimental_vkThreadInfoSection",
+          seenIds.threadInfoSection,
+          registration,
+        );
+        collected.threadInfoSections.push({
+          id,
+          group: experimental_THREAD_INFO_SECTION_GROUPS.changes,
+          order: VK_THREAD_INFO_SECTION_ORDER,
+          component: vkTitledInfoSection(id, title, component),
         });
       },
       experimental_sourceCodeRenderer(registration) {

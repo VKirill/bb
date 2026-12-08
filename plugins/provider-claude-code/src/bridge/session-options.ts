@@ -10,6 +10,16 @@ import { join } from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import type {
+  VkLaunchTuning,
+  VkRuntimeSessionPolicy,
+} from "@get-bb/plugin-sdk/provider-bridge";
+import { vkPolicyAllows } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  buildClaudeVkSessionOptions,
+  listClaudeBbSkillNames,
+} from "./vk-session-policy.js";
+import { claudeConfigDirectory } from "./session-fork.js";
+import type {
   ClaudeMutableFlagSettings,
   ClaudeSdkReasoningEffort,
   SdkSessionOptions,
@@ -18,6 +28,7 @@ import type {
 export interface BuildSessionOptionsArgs {
   additionalWorkspaceWriteRoots?: readonly string[];
   baseInstructions?: string;
+  bridgeToolNames?: readonly string[];
   cwd: string;
   instructionMode: InstructionMode;
   model?: string;
@@ -32,6 +43,21 @@ export interface BuildSessionOptionsArgs {
   artifactsEnabled: boolean;
   sandboxEnabled: boolean;
   memoryEnabled?: boolean;
+  /** VK EXPERIMENTAL: the bridge half of a session policy. */
+  vkSessionPolicy?: VkRuntimeSessionPolicy;
+  /** VK EXPERIMENTAL: launch tuning a plugin set for this thread (`claude` half). */
+  vkLaunchTuning?: VkLaunchTuning;
+  vkCompiledMainAgent?: {
+    id: string;
+    sourceVersion: string;
+    sourceHash: string;
+    description: string;
+    prompt: string;
+    tools?: string[];
+    disallowedTools?: string[];
+    skills?: string[];
+    mcpServers?: string[];
+  };
 }
 
 type WorkspaceWriteSandboxArgs = Pick<
@@ -248,15 +274,44 @@ export function buildSessionOptions(
     ? (params.additionalWorkspaceWriteRoots ?? []).filter(isExistingDirectory)
     : [];
   const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
-  const flagSettings = buildFlagSettings(params);
+  const vk = params.vkSessionPolicy
+    ? buildClaudeVkSessionOptions({
+        bbSkillNames: listClaudeBbSkillNames(params.plugins),
+        configDir: claudeConfigDirectory(env, params.cwd),
+        cwd: params.cwd,
+        policy: params.vkSessionPolicy,
+      })
+    : null;
+  // The session policy narrows the provider's own flags, so it is spread last (its `autoMemoryEnabled: false` wins).
+  const flagSettings = {
+    ...buildFlagSettings(params),
+    ...(vk?.flagSettings ?? {}),
+  };
   const effort =
     params.reasoningLevel === undefined
       ? undefined
       : toSdkEffort(params.reasoningLevel);
-  const extraArgs = buildChromeExtraArgs(params.chromeEnabled);
+  // VK EXPERIMENTAL: launch tuning (a plugin narrows how this session starts): `--disable-slash-commands` drops every skill and built-in command.
+  const vkClaudeTuning = params.vkLaunchTuning?.claude;
+  const chromeArgs = buildChromeExtraArgs(params.chromeEnabled);
+  const extraArgs =
+    vkClaudeTuning?.disableSlashCommands === true
+      ? { ...chromeArgs, "disable-slash-commands": null }
+      : chromeArgs;
+  // VK EXPERIMENTAL: the bridge-level tool denials of a compiled MAIN agent, a session policy and launch tuning.
+  const vkDisallowedTools = [
+    ...new Set([
+      ...(params.vkCompiledMainAgent?.disallowedTools ?? []),
+      ...(vk?.disallowedTools ?? []),
+      ...(vkClaudeTuning?.disallowedTools ?? []),
+    ]),
+  ];
 
   return {
     cwd: params.cwd,
+    ...(params.vkCompiledMainAgent?.tools
+      ? { tools: params.vkCompiledMainAgent.tools }
+      : {}),
     systemPrompt,
     model,
     env: {
@@ -275,5 +330,82 @@ export function buildSessionOptions(
     ...(additionalDirectories.length > 0
       ? { additionalDirectories: [...additionalDirectories] }
       : {}),
+    ...(vkDisallowedTools.length > 0 ? { vkDisallowedTools } : {}),
+    ...(vk && Object.keys(vk.mcpServers).length > 0
+      ? { mcpServers: vk.mcpServers }
+      : {}),
+    ...(vk?.strictMcpConfig ? { vkStrictMcpConfig: true } : {}),
+    ...(vk?.skills ? { vkSkills: vk.skills } : {}),
+    ...(vk && Object.keys(vk.flagSettings).length > 0
+      ? { vkFlagSettings: vk.flagSettings }
+      : {}),
+    ...compiledMainAgentQueryOptions(
+      params.vkCompiledMainAgent,
+      params.vkSessionPolicy,
+      params.bridgeToolNames,
+    ),
   };
+}
+
+function compiledMainAgentQueryOptions(
+  profile: BuildSessionOptionsArgs["vkCompiledMainAgent"],
+  policy: VkRuntimeSessionPolicy | undefined,
+  bridgeToolNames: readonly string[] | undefined,
+): Pick<SdkSessionOptions, "agent" | "agents"> {
+  if (!profile) return {};
+  if (
+    !profile.id ||
+    !profile.prompt ||
+    !profile.sourceHash ||
+    !profile.description
+  ) {
+    throw new Error("vk_compiled_main_agent_incomplete");
+  }
+  const definition: NonNullable<Options["agents"]>[string] = {
+    description: profile.description,
+    prompt: profile.prompt,
+    ...(profile.tools
+      ? {
+          tools: [
+            ...new Set([...profile.tools, ...(bridgeToolNames ?? [])]),
+          ],
+        }
+      : {}),
+    ...(profile.disallowedTools
+      ? { disallowedTools: profile.disallowedTools }
+      : {}),
+    ...(profile.skills
+      ? {
+          skills: profile.skills.filter(
+            (name) =>
+              !policy?.skills ||
+              vkPolicyAllows(
+                policy.skills,
+                name,
+                name.includes(":") ? name.slice(name.indexOf(":") + 1) : name,
+              ),
+          ),
+        }
+      : {}),
+    ...(profile.mcpServers
+      ? {
+          mcpServers: [
+            ...new Set([
+              "bb-bridge",
+              ...profile.mcpServers.filter(
+                (name) =>
+                  !policy?.mcpServers ||
+                  vkPolicyAllows(policy.mcpServers, name),
+              ),
+            ]),
+          ],
+        }
+      : {}),
+  };
+  if ("model" in definition || "permissionMode" in definition) {
+    throw new Error(
+      "vk_compiled_main_agent_must_omit_model_and_permissionMode",
+    );
+  }
+  return { agent: profile.id, agents: { [profile.id]: definition } };
 }

@@ -71,6 +71,12 @@ import { setPluginAgentContributions } from "./services/plugins/plugin-agent-con
 import { setPluginThreadEventEmitter } from "./services/plugins/plugin-thread-events.js";
 import { setPathPluginPreserver } from "./services/plugins/path-plugin-preservation.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
+import { installVkHookPolicy } from "./services/plugins/vk-hook-policy.js"; // VK EXPERIMENTAL
+import { installVkRpcCaller } from "./services/plugins/vk-rpc-caller.js"; // VK EXPERIMENTAL
+import {
+  createVkOwnerGate,
+  registerVkOwnerRoutes,
+} from "./services/plugins/vk-owner-auth.js"; // VK EXPERIMENTAL
 import {
   setEnvironmentProviderRecheckHandler,
   setEnvironmentProvisioningRecheckHandler,
@@ -929,6 +935,10 @@ export function createApp(
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);
+  // VK EXPERIMENTAL: hook timeouts show on the thread timeline.
+  installVkHookPolicy(deps);
+  // VK EXPERIMENTAL: where the key for per-thread caller tokens lives.
+  installVkRpcCaller(deps);
   setPluginEnvironmentProviderBridge(pluginService.environmentProviders);
   setEnvironmentProvisioningRecheckHandler((threadId) =>
     recheckEnvironmentProvisioning(deps, threadId),
@@ -996,6 +1006,9 @@ export function createApp(
     }
     return next();
   });
+  // VK EXPERIMENTAL: owner-only core routes (install plugin, answer the owner's form, write host files).
+  publicApi.use("*", createVkOwnerGate({ ...deps, plugins: pluginService }));
+  registerVkOwnerRoutes(publicApi, deps);
   const pluginCatalogService = createPluginCatalogService({
     db: deps.db,
     appVersion: deps.config.appVersion,

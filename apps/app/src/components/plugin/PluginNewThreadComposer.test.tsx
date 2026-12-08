@@ -48,9 +48,10 @@ import {
   type NewThreadComposerState,
 } from "@/components/promptbox/NewThreadComposer";
 import { setComposerSelectionSettleTimeoutForTest } from "@/components/promptbox/composer-selection-settle";
-import type {
-  ComposerDraftStore,
-  PluginComposerHost,
+import {
+  PluginComposerSelectionProvider,
+  type ComposerDraftStore,
+  type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import {
   resetPluginSlotStoreForTest,
@@ -88,6 +89,7 @@ import { PluginNewThreadComposer } from "./PluginNewThreadComposer";
 import { PluginContext } from "./plugin-context";
 import { initialPromptSeedFromComposer } from "@/lib/initial-prompt-seed";
 import { buildPluginEditThreadPrompt } from "@/lib/resource-edit-prompt";
+import { experimental_useComposerSelection as useComposerSelection } from "@/lib/plugin-sdk-hooks";
 
 function PanedRootComposeView() {
   return (
@@ -1301,6 +1303,28 @@ describe("PluginNewThreadComposer seeding", () => {
     await waitFor(() => {
       expect(promptBoxText()).toBe("updated through the Composer API");
     });
+  });
+
+  it("attaches hidden data to ordinary Send without editing the draft", async () => {
+    const submitted: NewThreadRequest[] = [];
+    renderComposer(
+      STORED_REQUEST,
+      (request) => {
+        submitted.push(request);
+      },
+      "hidden-data",
+    );
+    await waitFor(() => expect(latestPromptBoxProps().disabled).toBe(false));
+    const host = latestPromptBoxProps().pluginComposerHost;
+    const text = host.getCurrent().text;
+    act(() => host.vkSetDispatchData!("lane-pilot", { token: "one" }));
+    expect(host.getCurrent().text).toBe(text);
+    await act(async () => latestPromptBoxProps().onSubmit());
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    expect(submitted[0]).toMatchObject({
+      pluginSubmission: { pluginId: "lane-pilot", data: { token: "one" } },
+    });
+    expect(JSON.stringify(submitted[0].input)).not.toContain("one");
   });
 
   it("preserves plugin submission data through a new-thread composer", async () => {
@@ -3409,6 +3433,13 @@ describe("NewThreadComposer setSelection", () => {
     vi.restoreAllMocks();
   });
 
+  function NativeSelectionProbe() {
+    const snapshot = useComposerSelection();
+    return (
+      <output data-testid="native-selection">{JSON.stringify(snapshot)}</output>
+    );
+  }
+
   function RootLikeComposer({
     initialProjectId,
     onSubmit = () => undefined,
@@ -3425,9 +3456,12 @@ describe("NewThreadComposer setSelection", () => {
         selectionScope="new-thread"
         onSubmit={onSubmit}
       >
-        {(composer) =>
-          composer.renderPromptBox({ mentionMenuPlacement: "bottom" })
-        }
+        {(composer) => (
+          <PluginComposerSelectionProvider value={composer.selectionSnapshot}>
+            <NativeSelectionProbe />
+            {composer.renderPromptBox({ mentionMenuPlacement: "bottom" })}
+          </PluginComposerSelectionProvider>
+        )}
       </NewThreadComposer>
     );
   }
@@ -3591,6 +3625,105 @@ describe("NewThreadComposer setSelection", () => {
       },
     });
     expect(reuseOptions).toEqual([]);
+  });
+
+  it("reactively exposes root selections while mounted without changing its draft", async () => {
+    getPromptDraftAccessor({ kind: "new-thread" }).setDraft({
+      text: "keep this draft",
+      mentions: [],
+      attachments: [],
+    });
+    render(rootLikeElement("proj_1"));
+    await waitFor(() => {
+      expect(
+        JSON.parse(screen.getByTestId("native-selection").textContent ?? "{}")
+          .status,
+      ).toBe("ready");
+    });
+    const before = JSON.parse(
+      screen.getByTestId("native-selection").textContent ?? "{}",
+    ) as {
+      scope: { projectId: string | null };
+      model: string;
+      environmentRequest: {
+        type: string;
+        environmentProviderId?: string;
+        machine?: { type: string; hostId?: string };
+        inputs?: unknown;
+      };
+      environmentProvenance: {
+        projectId: string;
+        sectionId: string | null;
+        projectSourceId?: string;
+        hostId?: string;
+        path?: string;
+      };
+    };
+    expect(before.scope.projectId).toBe("proj_1");
+    expect(before.model).toBeTruthy();
+    expect(before.environmentRequest).toMatchObject({
+      type: "provider",
+      environmentProviderId: "project-checkout",
+      machine: { type: "existing", hostId: "host_1" },
+      inputs: {},
+    });
+    expect(before.environmentProvenance).toEqual({
+      projectId: "proj_1",
+      sectionId: null,
+      projectSourceId: "src_1",
+      hostId: "host_1",
+      path: "/repo",
+    });
+
+    await settled(
+      currentHost().setSelection!({
+        projectId: "proj_2",
+        model: "gpt-5.6-sol",
+        reasoningLevel: "high",
+      }),
+    );
+
+    await waitFor(() => {
+      const current = JSON.parse(
+        screen.getByTestId("native-selection").textContent ?? "{}",
+      ) as {
+        scope: { projectId: string | null };
+        model: string;
+        reasoningLevel: string;
+      };
+      expect(current.scope.projectId).toBe("proj_2");
+      expect(current.model).toBe("gpt-5.6-sol");
+      expect(current.reasoningLevel).toBe("high");
+    });
+
+    await settled(
+      currentHost().setSelection!({
+        projectId: "proj_1",
+        environment: {
+          type: "provider",
+          environmentProviderId: "git-worktree",
+          machine: { type: "existing", hostId: "host_2" },
+          inputs: null,
+        },
+      }),
+    );
+    await waitFor(() => {
+      const current = JSON.parse(
+        screen.getByTestId("native-selection").textContent ?? "{}",
+      ) as {
+        scope: { projectId: string | null };
+        environment: {
+          kind: string;
+          machine?: { type: string; hostId?: string };
+        };
+      };
+      expect(current.scope.projectId).toBe("proj_1");
+      expect(current.environment.kind).toBe("provisioning");
+      expect(current.environment.machine?.hostId).toBe("host_2");
+    });
+    expect(
+      getPromptDraftAccessor({ kind: "new-thread" }).getCurrent().text,
+    ).toBe("keep this draft");
   });
 
   it("switches the project first and remembers the environment and machine for the new project", async () => {

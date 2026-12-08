@@ -6,9 +6,10 @@ import {
   type McpSdkServerConfigWithInstance,
   type McpServerStatus,
   type OnElicitation,
+  type McpServerConfig,
   type Options,
-  type Query,
   type Settings,
+  type Query,
   type SDKMessage,
   type SDKUserMessage,
   type SlashCommand,
@@ -39,8 +40,9 @@ export interface SdkSessionOptions {
   hooks?: Options["hooks"];
   mcpServers?: Record<
     string,
-    McpSdkServerConfigWithInstance | McpHttpServerConfig
+    McpSdkServerConfigWithInstance | McpHttpServerConfig | McpServerConfig
   >;
+  tools?: Options["tools"];
   allowedTools?: string[];
   disallowedTools?: string[];
   canUseTool?: CanUseTool;
@@ -52,6 +54,13 @@ export interface SdkSessionOptions {
   settings?: Options["settings"];
   extraArgs?: Options["extraArgs"];
   recordThreadId?: () => string;
+  /** VK EXPERIMENTAL: session-policy switches (see vk-session-policy.ts). */
+  vkDisallowedTools?: string[];
+  vkStrictMcpConfig?: boolean;
+  vkSkills?: string[];
+  vkFlagSettings?: Settings;
+  agent?: Options["agent"];
+  agents?: Options["agents"];
 }
 
 export type ClaudeSdkReasoningEffort =
@@ -247,7 +256,11 @@ export class SdkSession {
     effort: ClaudeSdkReasoningEffort | undefined;
     settings: ClaudeMutableFlagSettings;
   }): Promise<void> {
-    await this.query?.applyFlagSettings(args.settings);
+    // The flag layer is replaced wholesale; keep the session policy in it, last, so it still narrows.
+    await this.query?.applyFlagSettings({
+      ...args.settings,
+      ...(this.options.vkFlagSettings ?? {}),
+    });
     this.options.effort = args.effort;
     const { effortLevel: _effortLevel, ...sessionSettings } = args.settings;
     const currentSettings =
@@ -255,10 +268,14 @@ export class SdkSession {
     this.options.settings = {
       ...currentSettings,
       ...sessionSettings,
+      ...(this.options.vkFlagSettings ?? {}),
     };
   }
 
   start(resumeSessionId?: string): void {
+    if (this.options.agent && !this.options.agents?.[this.options.agent]) {
+      throw new Error("vk_compiled_main_agent_dropped");
+    }
     if (resumeSessionId) {
       this.sessionId = resumeSessionId;
     } else if (this.options.sessionId) {
@@ -300,6 +317,7 @@ export class SdkSession {
       ...(this.options.mcpServers
         ? { mcpServers: this.options.mcpServers }
         : {}),
+      ...(this.options.tools ? { tools: this.options.tools } : {}),
       ...(this.options.allowedTools
         ? { allowedTools: this.options.allowedTools }
         : {}),
@@ -335,6 +353,13 @@ export class SdkSession {
         ...this.options.extraArgs,
         "replay-user-messages": null,
       },
+      ...(this.options.vkDisallowedTools
+        ? { disallowedTools: this.options.vkDisallowedTools }
+        : {}),
+      ...(this.options.vkStrictMcpConfig ? { strictMcpConfig: true } : {}),
+      ...(this.options.vkSkills ? { skills: this.options.vkSkills } : {}),
+      ...(this.options.agent ? { agent: this.options.agent } : {}),
+      ...(this.options.agents ? { agents: this.options.agents } : {}),
     };
 
     try {

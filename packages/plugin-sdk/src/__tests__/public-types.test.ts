@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type {
   BbPluginApi,
+  ExperimentalVkInspectRequiredSessionPoliciesArgs,
+  ExperimentalVkInspectRequiredSessionPoliciesResult,
+  PluginBbSdk,
   PluginEnvironmentProviderDeclaration,
   PluginEnvironments,
 } from "../index.js";
@@ -14,6 +17,7 @@ type ExpectedBbPluginApiKey =
   | "cli"
   | "events"
   | "experimental_aiServices"
+  | "vk"
   | "experimental_environments"
   | "experimental_experiment"
   | "experimental_hooks"
@@ -395,4 +399,15 @@ it("requires provider presentation fields in author-facing declarations", () => 
     description: string;
     icon: string;
   }>();
+});
+
+it("keeps required-session-policy inspection optional on the plugin SDK", () => {
+  expectTypeOf<
+    PluginBbSdk["threads"]["experimental_vkInspectRequiredSessionPolicies"]
+  >().toEqualTypeOf<
+    | ((
+        args: ExperimentalVkInspectRequiredSessionPoliciesArgs,
+      ) => Promise<ExperimentalVkInspectRequiredSessionPoliciesResult>)
+    | undefined
+  >();
 });

@@ -86,6 +86,8 @@ export interface AcpSessionParams {
   dynamicTools?: readonly DynamicTool[];
   deferBridgeTools: boolean;
   mcpServers?: readonly BridgeMcpServer[];
+  /** VK EXPERIMENTAL: the ACP mode a plugin's launch tuning asks for; applied once the session exists. */
+  vkAcpMode?: string;
 }
 
 function sanitizeAcpSkillDescription(description: string): string {

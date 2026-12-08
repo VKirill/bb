@@ -241,6 +241,35 @@ export {
   ProviderRequestDecodeError,
   ProviderResponseEncodeError,
 } from "@bb/provider-bridge-protocol/bridge-kit";
+// VK EXPERIMENTAL — absent from upstream bb: per-session skill root filter.
+export { vkFilterSkillRoot } from "@bb/provider-bridge-protocol/bridge-kit";
+export {
+  readVkRuntimeSessionPolicy,
+  vkPolicyAllows,
+  vkRuntimeSessionPolicySchema,
+} from "@bb/domain/vk-session-policy";
+export type {
+  VkPolicyFilter,
+  VkRuntimeSessionPolicy,
+} from "@bb/domain/vk-session-policy";
+export {
+  parseVkCompiledMainAgent,
+  readVkCompiledMainAgent,
+  vkCompiledMainAgentSchema,
+  VK_COMPILED_MAIN_AGENT_PROVIDER_OPTION,
+} from "@bb/domain/vk-compiled-main-agent";
+export type { VkCompiledMainAgent } from "@bb/domain/vk-compiled-main-agent";
+// VK EXPERIMENTAL: launch tuning (what core hands a bridge as the `vkLaunchTuning` provider option).
+export {
+  readVkLaunchTuning,
+  sanitizeVkAcpLaunch,
+  vkLaunchTuningSchema,
+  VK_LAUNCH_TUNING_PROVIDER_OPTION,
+} from "@bb/domain/vk-launch-tuning";
+export type {
+  VkAcpLaunch,
+  VkLaunchTuning,
+} from "@bb/domain/vk-launch-tuning";
 export type {
   BoundedLineReaderArgs,
   BridgeJsonRpcResponse,

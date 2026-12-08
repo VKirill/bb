@@ -22,6 +22,7 @@ import {
 import { z } from "zod";
 import type {
   CanUseTool,
+  McpSdkServerConfigWithInstance,
   SDKMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";

@@ -10,12 +10,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type {
-  AvailableModel,
-  ProviderInfo,
-  ProviderOptionDescriptor,
-  ReasoningLevel,
-  ServiceTier,
+import {
+  defaultExperiments,
+  type AvailableModel,
+  type Experiments,
+  type ProviderInfo,
+  type ProviderOptionDescriptor,
+  type ReasoningLevel,
+  type ServiceTier,
 } from "@bb/domain";
 import { createDeferredPromise } from "@bb/test-helpers";
 import { makeProviderInfo } from "@bb/test-helpers/domain-fixtures";
@@ -25,8 +27,12 @@ import type {
   SystemProvidersQuery,
 } from "@bb/server-contract";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
+import {
+  systemConfigQueryKey,
+  systemExecutionOptionsQueryKey,
+} from "@/hooks/queries/query-keys";
 import { useSystemExecutionOptions } from "@/hooks/queries/system-queries";
+import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { registerActiveComposerCandidate } from "@/lib/active-composer";
@@ -214,7 +220,9 @@ function renderPicker({
   mixed,
   agentSections,
   onAgentOptionChange = vi.fn(),
+  experiments,
 }: {
+  experiments?: Experiments;
   onSelectedProviderChange?: ((value: string) => void) | null;
   onModelChange?: (value: string) => void;
   onReasoningChange?: (value: ReasoningLevel) => void;
@@ -244,6 +252,12 @@ function renderPicker({
   onAgentOptionChange?: (optionId: string, value: SessionOptionChoice) => void;
 } = {}) {
   const { queryClient, wrapper } = createQueryClientTestHarness();
+  if (experiments) {
+    queryClient.setQueryData(
+      systemConfigQueryKey(),
+      makeSystemConfig({ experiments }),
+    );
+  }
   queryClient.setQueryData(
     systemExecutionOptionsQueryKey({
       environmentId: providerRouting?.environmentId ?? null,
@@ -326,6 +340,7 @@ afterEach(() => {
   document.body.replaceChildren();
   commandHandlers.clear();
   vi.clearAllMocks();
+  localStorage.clear();
 });
 
 await ModelReasoningMenu.preload();
@@ -370,7 +385,8 @@ describe("ModelReasoningPicker", () => {
     await expectNonmodalPicker({
       trigger,
       open: () => fireEvent.click(trigger),
-      content: () => screen.queryByRole("button", { name: "5.5" }),
+      // VK model-picker-unity: model rows are always listbox options.
+      content: () => screen.queryByRole("option", { name: "5.5" }),
     });
   });
 
@@ -399,7 +415,7 @@ describe("ModelReasoningPicker", () => {
         name: "Provider, model and reasoning",
       }),
     );
-    const model = screen.getByRole("button", { name: "5.5" });
+    const model = screen.getByRole("option", { name: "5.5" });
     model.focus();
     fireEvent.keyDown(model, { key: "ArrowRight" });
     expect(onReasoningChange).toHaveBeenCalledExactlyOnceWith("high");
@@ -559,7 +575,8 @@ describe("ModelReasoningPicker", () => {
     const moreModels = screen.getByRole("button", { name: "More models" });
     fireEvent.pointerEnter(moreModels);
     expect(moreModels.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.pointerEnter(screen.getByRole("button", { name: "5.5" }));
+    // VK model-picker-unity: model rows are always listbox options.
+    fireEvent.pointerEnter(screen.getByRole("option", { name: "5.5" }));
     expect(moreModels.getAttribute("aria-expanded")).toBe("false");
     act(() => moreModels.focus());
     fireEvent.keyDown(moreModels, { key: "Enter" });
@@ -907,6 +924,58 @@ describe("ModelReasoningPicker", () => {
     expect(screen.getByRole("dialog")).not.toBeNull();
   });
 
+  it("marks the portaled picker as native no-drag content", () => {
+    renderPicker();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    expect(
+      screen.getByRole("dialog").getAttribute("data-bb-portaled-overlay"),
+    ).toBe("");
+  });
+
+  it("caps the desktop picker and scrolls only the model list", () => {
+    renderPicker({ modelOptions: manyCodexModels });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    const menu = screen.getByRole("dialog");
+    expect(menu.className).toContain(
+      "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))]",
+    );
+    expect(menu.className).toContain("overflow-hidden");
+
+    const scrollers = [
+      ...(menu.className.includes("overflow-y-auto") ? [menu] : []),
+      ...menu.querySelectorAll<HTMLElement>("[class*='overflow-y-auto']"),
+    ];
+    expect(scrollers).toHaveLength(1);
+
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(scrollers[0]).toBe(models);
+    expect(models.className).toContain("overscroll-contain");
+    expect(models.className).toContain("h-52");
+    expect(menu.className).toContain("w-80");
+    expect(models.contains(screen.getByText("High"))).toBe(false);
+  });
+
+  it("caps compact list height so the drawer does not grow with the catalog", async () => {
+    renderPicker({ compact: true, modelOptions: manyCodexModels });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    expect(screen.getByRole("dialog").className).not.toContain("100dvh");
+    expect(
+      (await screen.findByRole("listbox", { name: "Models" })).className,
+    ).toContain("h-52");
+  });
+
   it.each([false, true])(
     "exposes the pressed provider while switching (compact=%s)",
     async (compact) => {
@@ -985,7 +1054,7 @@ describe("ModelReasoningPicker", () => {
     fireEvent.click(trigger);
     expect(screen.queryByRole("button", { name: "Exit handoff" })).toBeNull();
     expect(screen.queryByText("Opus 4.7")).toBeNull();
-    expect(screen.getByRole("button", { name: "5.5" })).not.toBeNull();
+    expect(screen.getByRole("option", { name: "5.5" })).not.toBeNull();
   });
 
   it("commits a handoff model directly from a provider preview", async () => {
@@ -1039,7 +1108,7 @@ describe("ModelReasoningPicker", () => {
       screen.getByRole("button", { name: "Hand off to new thread" }),
     );
     expect(onStart).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: "5.5" }));
+    fireEvent.click(screen.getByRole("option", { name: "5.5" }));
     expect(onSelect).toHaveBeenCalledWith(
       expect.objectContaining({ providerId: "codex" }),
     );
@@ -1385,6 +1454,98 @@ describe("ModelReasoningPicker", () => {
 
     expect(onModelChange).toHaveBeenCalledWith("gpt-4.1-legacy");
   });
+
+  it("stars a model so it appears in Favorite models above the catalog", () => {
+    const { onModelChange } = renderPicker({ modelOptions: manyCodexModels });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    const o3 = screen.getByRole("option", { name: "o3" });
+    fireEvent.click(
+      o3.parentElement!.querySelector(
+        '[aria-label="Add to favorites"]',
+      ) as HTMLButtonElement,
+    );
+
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(screen.getByText("Favorite models")).toBeTruthy();
+    expect(screen.getByText("All models")).toBeTruthy();
+    expect(screen.getAllByRole("option", { name: "o3" })).toHaveLength(1);
+    expect(
+      screen.getAllByRole("button", { name: "Remove from favorites" }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("shows no favorite star once the vkFavoriteModels switch is off", () => {
+    renderPicker({
+      modelOptions: manyCodexModels,
+      experiments: { ...defaultExperiments, vkFavoriteModels: false },
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    expect(screen.getByRole("option", { name: "o3" })).toBeTruthy();
+    expect(document.querySelector('[aria-label="Add to favorites"]')).toBeNull();
+    expect(screen.queryByText("Favorite models")).toBeNull();
+  });
+
+  it("opens a provider spoiler to show that family's models", () => {
+    renderPicker({
+      modelOptions: [
+        { value: "ds-pro", label: "DeepSeek/V4 Pro" },
+        { value: "ds-flash", label: "DeepSeek/V4.1 Flash" },
+        { value: "zen-pickle", label: "OpenCode Zen/Big Pickle" },
+        { value: "zen-mimo", label: "OpenCode Zen/MiMo" },
+        { value: "glm", label: "Z.AI/GLM-5.3-Flash" },
+        { value: "glm2", label: "Z.AI/GLM-5.3" },
+      ],
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+
+    expect(screen.getByRole("button", { name: /DeepSeek/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "V4 Pro" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Big Pickle" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /OpenCode Zen/ }));
+    expect(screen.getByRole("option", { name: "Big Pickle" })).toBeTruthy();
+  });
+});
+
+describe("ModelReasoningPicker vendor subgroups", () => {
+  it("opens the selected model's vendor, then another vendor on click", () => {
+    renderPicker({
+      modelOptions: [
+        { value: "or-free", label: "OpenRouter/🎁 Free/Gemma" },
+        { value: "or-opus", label: "OpenRouter/Anthropic/Claude Opus" },
+        { value: "or-haiku", label: "OpenRouter/Anthropic/Claude Haiku" },
+        { value: "ds-pro", label: "DeepSeek/V4 Pro" },
+        { value: "ds-flash", label: "DeepSeek/V4.1 Flash" },
+        { value: "ds-lite", label: "DeepSeek/V4 Lite" },
+      ],
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    // The first model is selected, so its provider and vendor start open.
+    expect(screen.getByRole("option", { name: "Gemma" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Anthropic/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Claude Opus" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Anthropic/ }));
+    expect(screen.getByRole("option", { name: "Claude Opus" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /OpenRouter/ }));
+    expect(screen.queryByRole("button", { name: /Anthropic/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Gemma" })).toBeNull();
+  });
 });
 
 describe("buildModelNavRows", () => {
@@ -1454,6 +1615,69 @@ describe("buildModelNavRows", () => {
       "model",
       "more-toggle",
       "model",
+    ]);
+  });
+
+  it("puts starred models above the catalog and omits them from All", () => {
+    const rows = buildModelNavRows({
+      modelOptions: primary,
+      moreModelOptions: more,
+      isCompactViewport: false,
+      isSearching: false,
+      showMoreModels: false,
+      favoriteOptions: [more[0]!],
+    });
+
+    expect(rows).toEqual([
+      { kind: "section", id: "favorites" },
+      { kind: "model", option: more[0], list: "favorites" },
+      { kind: "section", id: "all" },
+      { kind: "model", option: primary[0], list: "all" },
+      { kind: "model", option: primary[1], list: "all" },
+    ]);
+  });
+
+  it("omits a starred catalog row from All", () => {
+    const rows = buildModelNavRows({
+      modelOptions: primary,
+      moreModelOptions: [],
+      isCompactViewport: false,
+      isSearching: false,
+      showMoreModels: false,
+      favoriteOptions: [primary[0]!],
+    });
+
+    expect(rows).toEqual([
+      { kind: "section", id: "favorites" },
+      { kind: "model", option: primary[0], list: "favorites" },
+      { kind: "section", id: "all" },
+      { kind: "model", option: primary[1], list: "all" },
+    ]);
+  });
+
+  it("collapses provider families until a spoiler is expanded", () => {
+    const deepseek = [
+      { value: "a", label: "DeepSeek/V4 Pro" },
+      { value: "b", label: "DeepSeek/V4.1" },
+    ];
+    const zen = [{ value: "c", label: "OpenCode Zen/Big Pickle" }];
+    const collapsed = buildModelNavRows({
+      modelOptions: [...deepseek, ...zen],
+      moreModelOptions: [],
+      isCompactViewport: false,
+      isSearching: false,
+      showMoreModels: false,
+      groups: [
+        { id: "DeepSeek", label: "DeepSeek", options: deepseek },
+        { id: "OpenCode Zen", label: "OpenCode Zen", options: zen },
+      ],
+      expandedGroupIds: new Set(["DeepSeek"]),
+    });
+    expect(collapsed.map((row) => row.kind)).toEqual([
+      "group",
+      "model",
+      "model",
+      "group",
     ]);
   });
 });

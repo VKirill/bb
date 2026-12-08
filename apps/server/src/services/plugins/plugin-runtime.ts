@@ -30,6 +30,13 @@ import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire, registerHooks } from "node:module";
 import { performance } from "node:perf_hooks";
+import { createVkPluginLifecycleRunner } from "./vk-plugin-lifecycle.js";
+import { createVkScheduleRunner } from "./vk-schedule-options.js";
+import {
+  VK_DRAIN_MAX_TIMEOUT_MS,
+  createVkDrainGate,
+  vkDrainNotReadyMessage,
+} from "./vk-plugin-drain.js";
 import semver from "semver";
 import { HOST_ARTIFACT_MAX_BYTES } from "@bb/host-daemon-contract/protocol";
 import { buildPluginApp } from "@bb/plugin-build";
@@ -45,6 +52,7 @@ import {
   getInstalledPlugin,
   getPluginSafeMode,
   getThread,
+  listDuePluginSchedules,
   listInstalledPlugins,
   prunePluginSchedules,
   upsertPluginSchedule,
@@ -74,6 +82,7 @@ import {
   settledWithin,
 } from "./plugin-time-box.js";
 import type {
+  PluginHookHandler,
   PluginHookName,
   PluginSettingDescriptors,
 } from "@get-bb/plugin-sdk";
@@ -840,6 +849,8 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   const recordOwners = new WeakMap<object, LoadedPlugin>();
+  // VK EXPERIMENTAL: hook records of plugins that declare `vk.lifecycle.drain`.
+  const vkDrainHookRecords = new WeakSet<object>();
 
   function ownedRecord<R extends object>(record: R, owner: LoadedPlugin): R {
     recordOwners.set(record, owner);
@@ -856,9 +867,29 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     const registrations: PluginHookRegistration<K>[] = [];
     for (const [id, plugin] of loaded) {
       const handler = plugin.handle.hooks[hook];
-      if (handler !== null) {
-        registrations.push(ownedRecord({ pluginId: id, handler }, plugin));
+      if (handler === null) continue;
+      const record = ownedRecord(
+        {
+          pluginId: id,
+          // VK EXPERIMENTAL: a draining plugin's hook waits for the new instance and then runs its handler.
+          handler:
+            plugin.manifest.vkLifecycleDrain === undefined
+              ? handler
+              : ((async (...args: Parameters<PluginHookHandler<K>>) => {
+                  // Held until the drain ends, bounded by the declared drain timeout (not the 10 s hook box).
+                  if (!(await vkDrainGate.waitForEnd(id))) {
+                    throw new Error(vkDrainNotReadyMessage(id));
+                  }
+                  const live = loaded.get(id)?.handle.hooks[hook] ?? handler;
+                  return live(...args);
+                }) as PluginHookHandler<K>),
+        },
+        plugin,
+      );
+      if (plugin.manifest.vkLifecycleDrain !== undefined) {
+        vkDrainHookRecords.add(record);
       }
+      registrations.push(record);
     }
     return registrations;
   }
@@ -1070,14 +1101,45 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     }
   }
 
+  // VK EXPERIMENTAL: isolated schedule runs, see vk-schedule-options.ts.
+  const vkScheduleRunner = createVkScheduleRunner({
+    db: deps.db,
+    logger,
+    invoke: async (pluginId, label, run) => {
+      const instance = loaded.get(pluginId);
+      if (instance === undefined) {
+        return {
+          ok: false,
+          error: `${label}: plugin "${pluginId}" is not loaded`,
+        };
+      }
+      const outcome = await invokeWrapped(instance, label, () => run());
+      return outcome.ok ? { ok: true } : { ok: false, error: outcome.error };
+    },
+  });
+
   async function invokeOwned<T>(
     record: object,
     label: string,
     run: () => Promise<T>,
   ): Promise<PluginHookInvocation<T>> {
-    const owner = recordOwners.get(record);
+    let owner = recordOwners.get(record);
     if (owner === undefined) {
       return { ok: false, error: `${label} has no loaded plugin owner` };
+    }
+    // VK EXPERIMENTAL: a drain-declaring plugin's hook waits out the drain
+    // before entering an instance (disposal drains the replaced instance's
+    // invocations, so waiting inside it would stall the reload) and then runs
+    // on the live instance, not the released one it was listed from.
+    if (vkDrainHookRecords.has(record)) {
+      const pluginId = owner.pluginId;
+      if (
+        vkDrainGate.isDraining(pluginId) &&
+        !(await vkDrainGate.waitForEnd(pluginId))
+      ) {
+        return { ok: false, error: vkDrainNotReadyMessage(pluginId) };
+      }
+      owner = loaded.get(pluginId) ?? owner;
     }
     const outcome = await invokeWrapped(owner, label, () => run());
     return outcome.ok
@@ -1975,10 +2037,73 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     return detail;
   }
 
-  async function loadOne(row: InstalledPluginRow): Promise<string | null> {
+  const { runLifecycle, lifecyclePluginIds } = createVkPluginLifecycleRunner({
+    db: deps.db,
+    hostArtifacts,
+    // 0.45: plugins load as a built server entry (cjs or esm); jiti is gone.
+    importModule: async (row, manifest) => {
+      const entry = await resolveServerEntry(row, manifest);
+      if (entry.loader === "cjs") {
+        const filename = runtimeRequire.resolve(entry.path);
+        try {
+          return runtimeRequire(filename) as unknown;
+        } finally {
+          const cached = runtimeRequire.cache[filename];
+          if (cached !== undefined) detachCommonJsModule(cached);
+          delete runtimeRequire.cache[filename];
+        }
+      }
+      // A query keeps this import out of the plugin's own module cache entry.
+      return import(
+        `${pathToFileURL(entry.path).href}?vk-lifecycle=${entry.digest}`
+      );
+    },
+    loadHostArtifact: loadHostArtifactCandidate,
+    callPluginHost: deps.callPluginHost,
+    disposePluginHost: deps.disposePluginHost,
+  });
+
+  // VK EXPERIMENTAL: reload/shutdown drain (vk-plugin-drain.ts); idle for plugins without `vk.lifecycle.drain`.
+  const vkDrainGate = createVkDrainGate();
+  const VK_SHUTDOWN_DRAIN_CAP_MARGIN_MS = 5_000;
+
+  /** Runs the replaced instance's `experimental_vkLifecycle` for reload or shutdown. True when it finished in time. */
+  async function vkRunDrain(
+    row: InstalledPluginRow,
+    previous: LoadedPlugin,
+    action: "reload" | "shutdown",
+  ): Promise<boolean> {
+    const declared = previous.manifest.vkLifecycleDrain;
+    if (declared === undefined) return false;
+    vkDrainGate.begin(row.id, declared.timeoutMs);
+    try {
+      const ran = await runLifecycle(row, action, previous.vkModule, {
+        timeoutMs: declared.timeoutMs,
+        deadline: Date.now() + declared.timeoutMs,
+        instanceId: previous.handle.vkInstanceId,
+      });
+      if (!ran) {
+        logger.warn(
+          `plugin ${row.id} declares vk.lifecycle.drain but exports no experimental_vkLifecycle; ${action} goes on without a drain`,
+        );
+      }
+      return ran;
+    } catch (error) {
+      logger.warn(
+        `plugin ${row.id} ${action} drain did not finish (${error instanceof Error ? error.message : String(error)}); ${action} goes on`,
+      );
+      return false;
+    }
+  }
+
+  async function loadOne(
+    row: InstalledPluginRow,
+    // VK EXPERIMENTAL: `enable` when the user switched the plugin on; otherwise reload or boot is inferred.
+    options?: { startReason?: "enable" },
+  ): Promise<string | null> {
     const attempt = startLoadAttempt(row.id);
     try {
-      return await loadOneAttempt(row, attempt);
+      return await loadOneAttempt(row, attempt, options);
     } catch (error) {
       if (!attempt.signal.aborted || error !== attempt.signal.reason) {
         throw error;
@@ -1992,6 +2117,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   async function loadOneAttempt(
     row: InstalledPluginRow,
     attempt: PluginLoadAttempt,
+    options?: { startReason?: "enable" },
   ): Promise<string | null> {
     const held = await heldDetail(row);
     if (held !== null) {
@@ -2047,6 +2173,10 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         "error",
         error instanceof Error ? error.message : String(error),
       );
+    }
+    vkScheduleRunner.noteManifest(row.id, manifest); // VK EXPERIMENTAL
+    for (const warning of manifest.vkLifecycleDrainWarnings ?? []) {
+      logger.warn(`plugin ${row.id}: ${warning}`);
     }
     const engineProblem =
       checkEngineRange(manifest) ?? checkPluginSdkRange(manifest);
@@ -2246,6 +2376,12 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         });
       },
       declaredIconNames: new Set(manifest.branding.icons.keys()),
+      // VK EXPERIMENTAL: bb.vk.startReason and the clearer host-call error for a draining plugin.
+      vk: {
+        startReason:
+          previous !== undefined ? "reload" : (options?.startReason ?? "boot"),
+        drainDeclared: manifest.vkLifecycleDrain !== undefined,
+      },
       brandingIcon: manifest.branding.icon,
       assertProviderRegistrable: (providerId) => {
         if (manifest.hostEntry !== undefined) {
@@ -2275,6 +2411,8 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       released: new AbortController(),
       invocations: new Set(),
     };
+    // VK EXPERIMENTAL: the module the drain handler of this instance will run from.
+    let vkLoadedModule: unknown;
     try {
       const serverEntry = await attempt.prepare(() =>
         resolveServerEntry(row, manifest),
@@ -2327,12 +2465,14 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         };
       }
       attempt.endPreparation();
+      vkLoadedModule = mod;
       const factory = mod.default;
       if (typeof factory !== "function") {
         throw new Error(
           `server entry must default-export a factory (bb) => void, got ${typeof factory}`,
         );
       }
+      if (previous === undefined) await runLifecycle(row, "enable", mod);
       await pluginCodeContext.run(row.id, () =>
         runEventLoopWork(`plugin:${row.id} load`, () =>
           runFactoryTimeBoxed(
@@ -2391,10 +2531,17 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       startedAt: 0,
       disposed: false,
     }));
+    if (manifest.vkLifecycleDrain !== undefined) {
+      plugin.vkModule = vkLoadedModule; // VK EXPERIMENTAL
+    }
     if (previous !== undefined) {
+      // VK EXPERIMENTAL: let the instance being replaced quiesce; new work for it waits for this one.
+      if (await vkRunDrain(row, previous, "reload"))
+        handle.vkSetAfterDrain(true);
       await disposePluginInstance(previous);
       const hungAfterDispose = hungServices.get(row.id);
       if (hungAfterDispose !== undefined && hungAfterDispose.size > 0) {
+        vkDrainGate.end(row.id);
         for (const rollback of rollbackGenerations.reverse()) rollback();
         loaded.delete(row.id);
         deps.sharedPorts?.clearDeclarationsForOwner(row.id);
@@ -2418,6 +2565,17 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     registrationProblems.delete(row.id);
     handle.activate();
     const now = Date.now();
+    // VK EXPERIMENTAL: runs that came due while a drain held them stay due for the new instance.
+    const vkHeldRuns = new Map<string, number>(
+      previous?.manifest.vkLifecycleDrain === undefined
+        ? []
+        : listDuePluginSchedules(deps.db, {
+            excludedKeys: new Set(),
+            limit: 1_000,
+            now,
+            pluginIds: [row.id],
+          }).map((due): [string, number] => [due.name, due.nextRunAt]),
+    );
     prunePluginSchedules(
       deps.db,
       row.id,
@@ -2428,12 +2586,14 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         pluginId: row.id,
         name: schedule.name,
         cron: schedule.cron,
-        nextRunAt: nextCronRunAt(schedule.cron, now),
+        nextRunAt:
+          vkHeldRuns.get(schedule.name) ?? nextCronRunAt(schedule.cron, now),
       });
     }
     for (const service of plugin.services) {
       runService(row.id, service);
     }
+    vkDrainGate.end(row.id);
     if (!needsConfiguration.has(row.id)) {
       const details = [
         registrationProblems.get(row.id),
@@ -2474,6 +2634,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
           `plugin ${id} interaction cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      vkScheduleRunner.abortPlugin(id); // VK EXPERIMENTAL
       await stopServices(id, plugin);
       await waitForWebSocketsClosed(plugin);
       await runDisposeHooks(plugin);
@@ -2514,13 +2675,73 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     deps.sharedPorts?.clearDeclarationsForOwner(id);
   }
 
+  /**
+   * VK EXPERIMENTAL: the shutdown drains of every plugin that declared one, in parallel, so stopping the
+   * server takes the longest declared timeout and not their sum. Each drain is bounded by its own timeout;
+   * the overall cap (longest declared timeout plus a margin, at most `VK_DRAIN_MAX_TIMEOUT_MS`) is a guard
+   * for a drain stuck behind a lifecycle lock. Gates stay closed until `disposeAll` disposes each plugin.
+   */
+  async function vkDrainAllForShutdown(pluginIds: Iterable<string>): Promise<void> {
+    const drains: Promise<unknown>[] = [];
+    let capMs = 0;
+    for (const id of pluginIds) {
+      const timeoutMs = loaded.get(id)?.manifest.vkLifecycleDrain?.timeoutMs;
+      if (timeoutMs === undefined) continue;
+      capMs = Math.max(capMs, timeoutMs);
+      drains.push(
+        withLifecycleLock(id, async () => {
+          // Re-read inside the lock: a reload that held it may have replaced the instance.
+          const running = loaded.get(id);
+          const row = getInstalledPlugin(deps.db, id);
+          if (
+            running?.manifest.vkLifecycleDrain !== undefined &&
+            row !== undefined
+          ) {
+            await vkRunDrain(row, running, "shutdown");
+          }
+        }).catch((error: unknown) => {
+          logger.warn(
+            `plugin ${id} shutdown drain failed (${error instanceof Error ? error.message : String(error)}); shutdown goes on`,
+          );
+        }),
+      );
+    }
+    if (drains.length === 0) return;
+    const overallCapMs = Math.min(
+      VK_DRAIN_MAX_TIMEOUT_MS,
+      capMs + VK_SHUTDOWN_DRAIN_CAP_MARGIN_MS,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const capped = new Promise<"capped">((resolve) => {
+      timer = setTimeout(() => resolve("capped"), overallCapMs);
+      timer.unref?.();
+    });
+    try {
+      if ((await Promise.race([Promise.all(drains), capped])) === "capped") {
+        logger.warn(
+          `shutdown drain of plugins exceeded ${overallCapMs}ms; stopping the server anyway`,
+        );
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   async function disposeAll(): Promise<void> {
     const pluginIds = new Set([
       ...loaded.keys(),
       ...unavailableProviderRegistrations.keys(),
     ]);
+    // VK EXPERIMENTAL: plugins that declared a drain quiesce first, all at once; without one this is a no-op.
+    await vkDrainAllForShutdown(pluginIds);
     for (const id of pluginIds) {
-      await withLifecycleLock(id, () => disposeOne(id));
+      await withLifecycleLock(id, async () => {
+        try {
+          await disposeOne(id);
+        } finally {
+          vkDrainGate.end(id);
+        }
+      });
     }
   }
 
@@ -2613,6 +2834,10 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     withServerBridgesHeld,
     loaded,
     loadOne,
+    runLifecycle,
+    lifecyclePluginIds,
+    vkScheduleRunner,
+    vkDrainGate,
     brandingAssets,
     safeModeActivationRefusal,
     setDevBuildProblem,

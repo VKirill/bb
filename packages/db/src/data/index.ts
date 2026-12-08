@@ -46,6 +46,9 @@ export * from "./thread-conversation-outlines.js";
 export * from "./thread-plugin-metadata.js";
 export * from "./thread-pruning.js";
 export * from "./thread-purges.js";
+// VK EXPERIMENTAL: required session policy per thread.
+export * from "./thread-required-session-policy.js";
+export * from "./vk-thread-marker.js";
 export * from "./thread-run-state.js";
 export * from "./thread-sections.js";
 export * from "./thread-environment-links.js";
@@ -53,3 +56,10 @@ export * from "./thread-tabs.js";
 export * from "./threads.js";
 export * from "./ui-preferences.js";
 export * from "./users.js";
+// VK EXPERIMENTAL: quiet child threads (plugin metadata flag), see vk-quiet-child.ts.
+export { VK_QUIET_CHILD_KEY, isVkQuietChildThread } from "./vk-quiet-child.js";
+export * from "./vk-thread-keys.js";
+export * from "./vk-child-told-parent.js";
+export * from "./vk-launch-tuning.js";
+export * from "./vk-thread-instructions.js"; // VK EXPERIMENTAL (thread-instructions)
+export * from "./vk-hidden-projects.js"; // VK EXPERIMENTAL (hidden-projects)

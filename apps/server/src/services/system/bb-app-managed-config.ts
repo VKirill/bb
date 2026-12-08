@@ -98,6 +98,26 @@ export function applyBbAppManagedConfig(
     args.managedConfig.customModels ?? args.baseConfig.customModels;
   args.targetConfig.sharedSkillRoots =
     args.managedConfig.sharedSkillRoots ?? args.baseConfig.sharedSkillRoots;
+  // VK EXPERIMENTAL: service tier for helper inference.
+  const managedInferenceServiceTier =
+    managedConfig.BB_INFERENCE_SERVICE_TIER === "fast" ||
+    managedConfig.BB_INFERENCE_SERVICE_TIER === "default"
+      ? managedConfig.BB_INFERENCE_SERVICE_TIER
+      : undefined;
+  args.targetConfig.inferenceServiceTier =
+    managedInferenceServiceTier ??
+    args.baseConfig.inferenceServiceTier ??
+    null;
+  if (args.targetConfig.inferenceServiceTier === "fast") {
+    process.env.BB_INFERENCE_SERVICE_TIER = "fast";
+  } else if (managedConfig.BB_INFERENCE_SERVICE_TIER === "default") {
+    delete process.env.BB_INFERENCE_SERVICE_TIER;
+  }
+  // VK EXPERIMENTAL: language of generated thread titles.
+  args.targetConfig.threadTitleLanguage =
+    managedConfig.BB_THREAD_TITLE_LANGUAGE ??
+    args.baseConfig.threadTitleLanguage ??
+    null;
 
   setOptionalAppUrl(
     args.targetConfig,

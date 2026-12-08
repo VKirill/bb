@@ -1,6 +1,7 @@
 import { HOST_TAILWIND_VERSION } from "@bb/plugin-build/host-tailwind-version";
 import type { PluginUpdateJobs } from "../services/plugins/plugin-update-jobs.js";
 import { timingSafeEqual } from "node:crypto";
+import { resolveVkPlaceView } from "../services/threads/vk-excluded-plugins.js";
 import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import type { Context, Hono } from "hono";
@@ -34,6 +35,9 @@ import {
   prefersRespondAsync,
   respondWithInstallJob,
 } from "./plugin-install-jobs.js";
+import type { PluginCliContext } from "@get-bb/plugin-sdk"; // VK EXPERIMENTAL
+import { classifyVkRpcCaller } from "../services/plugins/vk-rpc-caller.js"; // VK EXPERIMENTAL
+import { vkOwnerAuthFor } from "../services/plugins/vk-owner-auth.js"; // VK EXPERIMENTAL
 import {
   createAppAssetCompressionCache,
   type AppAssetCompressionCache,
@@ -573,6 +577,31 @@ export function registerPluginRoutes(
     return new Response(body, { headers });
   });
 
+  // VK EXPERIMENTAL: plugins the session policy of a place leaves out (the
+  // composer hides their UI there) and its skills filter (for `/`).
+  app.get("/plugins/vk-excluded-plugins", async (context) => {
+    const problem = localAuthProblem(context, deps);
+    if (problem) {
+      return context.json({ ok: false, error: problem.error }, problem.status);
+    }
+    const read = (name: string) => {
+      const value = context.req.query(name);
+      return value !== undefined && value.length > 0 ? value : null;
+    };
+    const view = await resolveVkPlaceView(deps.db, {
+      projectId: read("projectId"),
+      hostId: read("hostId"),
+      environmentId: read("environmentId"),
+      path: read("path"),
+      threadId: read("threadId"),
+    });
+    return context.json({
+      ok: true,
+      pluginIds: [...view.excludedPluginIds].sort(),
+      skills: view.skills,
+    });
+  });
+
   app.post("/plugins/:id/cli", async (context) => {
     const authProblem = localAuthProblem(context, deps);
     if (authProblem) {
@@ -581,6 +610,7 @@ export function registerPluginRoutes(
         authProblem.status,
       );
     }
+    const vkOwnerAuth = await vkOwnerAuthFor(context); // VK EXPERIMENTAL: before the body is read
     const body = (await context.req.json().catch(() => null)) as {
       argv?: unknown;
       cwd?: unknown;
@@ -594,16 +624,18 @@ export function registerPluginRoutes(
         400,
       );
     }
-    const ctx: {
-      cwd?: string;
-      threadId?: string;
-      projectId?: string;
-      signal?: AbortSignal;
-    } = {};
+    const ctx: PluginCliContext = {};
     if (typeof body?.cwd === "string") ctx.cwd = body.cwd;
     if (typeof body?.threadId === "string") ctx.threadId = body.threadId;
     if (typeof body?.projectId === "string") ctx.projectId = body.projectId;
     ctx.signal = context.req.raw.signal;
+    // VK EXPERIMENTAL: who is behind this CLI call (handed on only to plugins that opt in).
+    ctx.experimental_vkCaller = classifyVkRpcCaller({
+      header: (name) => context.req.header(name),
+      pluginCaller: { kind: "client" },
+      browserGuardPassed: true,
+      ownerAuth: vkOwnerAuth,
+    });
     return pluginCliResponse(
       plugins.runCliCommand(context.req.param("id"), argv, ctx),
       PLUGIN_CLI_KEEPALIVE_MS,
@@ -1081,6 +1113,7 @@ export function registerPluginRoutes(
         403,
       );
     }
+    const vkOwnerAuth = await vkOwnerAuthFor(context); // VK EXPERIMENTAL: before the body is read
     const rawBody = await context.req.text();
     let input: unknown;
     if (rawBody.length > 0) {
@@ -1144,6 +1177,13 @@ export function registerPluginRoutes(
       callerResolution.caller,
       { id: getRequestUser(context) },
       context.req.raw.signal,
+      // VK EXPERIMENTAL: handed to the handler only when the plugin opts in.
+      classifyVkRpcCaller({
+        header: (name) => context.req.header(name),
+        pluginCaller: callerResolution.caller,
+        browserGuardPassed: true,
+        ownerAuth: vkOwnerAuth,
+      }),
     );
     if (!outcome.ok) {
       return context.json(

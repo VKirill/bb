@@ -25,6 +25,7 @@ import {
 } from "./prompt-attachments.js";
 import { providerInstallationGateKey } from "../provider-installation-gate.js";
 import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
+import { vkRetryThreadStartOnTimeout } from "../vk-thread-start-retry.js"; // VK EXPERIMENTAL (thread-start-retry)
 import {
   currentTurnSubmitTrace,
   markTurnSubmitTraceSpan,
@@ -269,7 +270,7 @@ export async function startThread(
         entry,
         threadId: command.threadId,
       });
-    const result = await entry.runtime.startThread({
+    const startArgs = {
       ...workspaceRoots,
       bridgeLaunch,
       skillRoots: entry.skillRoots,
@@ -286,8 +287,13 @@ export async function startThread(
       mcpServers: command.mcpServers,
       instructionMode: command.instructionMode,
       ...(command.fork ? { fork: command.fork } : {}),
+    };
+    // VK EXPERIMENTAL (thread-start-retry)
+    return await vkRetryThreadStartOnTimeout({
+      command,
+      options,
+      start: () => entry.runtime.startThread(startArgs),
     });
-    return result;
   } catch (error) {
     await cleanupAfterPostStagingFailure(staged.cleanup);
     throw error;

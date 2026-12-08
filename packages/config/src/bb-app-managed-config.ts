@@ -7,11 +7,17 @@ const BUNDLED_PROVIDER_IDS = ["codex", "claude-code", "pi"] as const;
 const BB_APP_CONFIG_FILE_NAME = "config.json";
 const BB_APP_ENV_FILE_NAME = "env.json";
 
-export type BbAppManagedConfigKey = "BB_APP_URL" | "BB_LOG_LEVEL";
+export type BbAppManagedConfigKey =
+  | "BB_APP_URL"
+  | "BB_INFERENCE_SERVICE_TIER"
+  | "BB_LOG_LEVEL"
+  | "BB_THREAD_TITLE_LANGUAGE";
 
 export const BB_APP_MANAGED_CONFIG_KEYS: BbAppManagedConfigKey[] = [
   "BB_APP_URL",
+  "BB_INFERENCE_SERVICE_TIER",
   "BB_LOG_LEVEL",
+  "BB_THREAD_TITLE_LANGUAGE",
 ];
 
 export const REMOVED_AI_SERVICE_CONFIG_KEYS: readonly string[] = [
@@ -39,7 +45,16 @@ interface ParseBbAppManagedConfigOptions {
 const bbAppManagedConfigValuesSchema = z
   .object({
     BB_APP_URL: z.string().optional(),
+    // VK EXPERIMENTAL: service tier for helper inference (titles, metadata).
+    BB_INFERENCE_SERVICE_TIER: z
+      .string()
+      .refine((value) => ["fast", "default"].includes(value), {
+        message: 'BB_INFERENCE_SERVICE_TIER must be "fast" or "default"',
+      })
+      .optional(),
     BB_LOG_LEVEL: z.string().optional(),
+    // VK EXPERIMENTAL: language of generated thread titles, e.g. "Russian".
+    BB_THREAD_TITLE_LANGUAGE: z.string().trim().min(1).max(40).optional(),
   })
   .strict();
 

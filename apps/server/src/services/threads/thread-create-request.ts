@@ -48,6 +48,9 @@ export interface ThreadCreateServiceRequestInput {
   startedOnBehalfOf: StartedOnBehalfOf | null;
   title?: string;
   visibility?: ThreadVisibility;
+  experimental_vkRequiredSessionPolicy?: CreateThreadRequest["experimental_vkRequiredSessionPolicy"];
+  experimental_vkCompiledMainAgent?: CreateThreadRequest["experimental_vkCompiledMainAgent"];
+  experimental_vkKey?: CreateThreadRequest["experimental_vkKey"];
 }
 
 export interface ThreadCreateServiceRequest extends Omit<
