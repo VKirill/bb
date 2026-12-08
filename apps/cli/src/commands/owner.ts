@@ -14,7 +14,7 @@ import {
   defaultOwnerKeyStore,
   loadOwnerKey,
 } from "../vk-owner-key.js";
-import { outputJson } from "./helpers.js";
+import { outputJson } from "../command-result.js";
 import { resolveLocalDataDir } from "./server-local.js";
 
 // VK EXPERIMENTAL: owner login (opt-in on the hub with BB_VK_OWNER_AUTH=1). See VK_PATCHES.md.

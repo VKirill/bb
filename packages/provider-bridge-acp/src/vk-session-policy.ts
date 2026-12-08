@@ -17,10 +17,24 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import type { AcpSkillRoot } from "./session-params.js";
-import {
-  cursorDataDirectory,
-  cursorProjectSlug,
-} from "./bridge/cursor-mcp-approval.js";
+
+function cursorProjectSlug(projectRoot: string): string {
+  return projectRoot
+    .replace(/[^a-zA-Z0-9]/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+function cursorDataDirectory(
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  const configured = env.CURSOR_DATA_DIR?.trim();
+  if (configured && configured.length > 0) {
+    return configured;
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return path.join(home, ".cursor");
+}
 
 /**
  * VK EXPERIMENTAL — not part of upstream bb.

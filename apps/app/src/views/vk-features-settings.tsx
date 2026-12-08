@@ -3,7 +3,7 @@ import { Switch } from "@bb/shared-ui/switch";
 import {
   SettingsSection,
   SettingsWithControl,
-} from "@/components/ui/settings-section.js";
+} from "@bb/shared-ui/settings-section";
 
 // VK EXPERIMENTAL: Settings -> «Функции VK», rendered from the vkFeatures list in @bb/domain.
 

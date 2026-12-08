@@ -380,32 +380,34 @@ describe("vk isolated schedules", () => {
     expect(row(db, "boomer", "boom").lastError).toContain("isolated exploded");
   });
 
-  it("keeps stock behaviour for plugins that did not opt in: the sweep awaits each schedule in order", async () => {
+  it("keeps stock behaviour for plugins that did not opt in: no VK signal and stock overlap guard", async () => {
     await install(
       "stockslow",
       `export default function plugin(bb: any) {
         const g = globalThis as any;
-        bb.background.schedule("a", "*/5 * * * *", () => g.__vk.wait("a"));
-        bb.background.schedule("b", "*/5 * * * *", async () => { g.__vk.started.push("b"); });
+        bb.background.schedule("a", "*/5 * * * *", (context?: any) => {
+          g.__vk.signals.a = context?.signal;
+          return g.__vk.wait("a");
+        });
+        bb.background.schedule("b", "*/5 * * * *", async (context?: any) => {
+          g.__vk.signals.b = context?.signal;
+          g.__vk.started.push("b");
+        });
       }`,
     );
     makeDue("stockslow", "a", 120_000);
     makeDue("stockslow", "b", 60_000);
-    let sweepDone = false;
-    const sweep = sweepDueSchedules(service, Date.now())
-      .then(() => {
-        sweepDone = true;
-      });
-    await vi.waitFor(() => expect(ctl.started).toEqual(["a"]));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(sweepDone).toBe(false);
-    expect(ctl.started).toEqual(["a"]);
-    expect(row(db, "stockslow", "b").lastStatus).toBeNull();
-    ctl.release("a");
-    await sweep;
+    await sweepDueSchedules(service, Date.now());
+    await vi.waitFor(() => expect(ctl.started).toEqual(["a", "b"]));
+    expect(ctl.signals.a).toBeUndefined();
+    expect(ctl.signals.b).toBeUndefined();
+    await vi.waitFor(() => expect(row(db, "stockslow", "b").lastStatus).toBe("ok"));
+    // Second due tick while stock schedule "a" is still running does not start a duplicate run.
+    makeDue("stockslow", "a", 30_000);
+    await sweepDueSchedules(service, Date.now());
     expect(ctl.started).toEqual(["a", "b"]);
-    expect(row(db, "stockslow", "a").lastStatus).toBe("ok");
-    expect(row(db, "stockslow", "b").lastStatus).toBe("ok");
+    ctl.release("a");
+    await vi.waitFor(() => expect(row(db, "stockslow", "a").lastStatus).toBe("ok"));
   });
 
   it("a stock manifest carries no vk property", async () => {
@@ -437,7 +439,10 @@ describe("vk isolated schedules", () => {
       "lenient",
       `export default function plugin(bb: any) {
         const g = globalThis as any;
-        bb.background.schedule("l", "*/5 * * * *", () => g.__vk.wait("l"));
+        bb.background.schedule("l", "*/5 * * * *", (context?: any) => {
+          g.__vk.signals.l = context?.signal;
+          return g.__vk.wait("l");
+        });
       }`,
       { schedules: { l: { isolated: "yes", timeoutMs: "soon" } }, hookPolicy: 1 },
     );
@@ -445,15 +450,11 @@ describe("vk isolated schedules", () => {
       "running",
     );
     makeDue("lenient", "l");
-    let done = false;
-    const sweep = sweepDueSchedules(service, Date.now()).then(() => {
-      done = true;
-    });
+    await sweepDueSchedules(service, Date.now());
     await vi.waitFor(() => expect(ctl.started).toEqual(["l"]));
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(done).toBe(false); // plain: the sweep still waits for it
+    expect(ctl.signals.l).toBeUndefined(); // plain stock schedule: invalid manifest did not enable VK isolation
     ctl.release("l");
-    await sweep;
+    await vi.waitFor(() => expect(row(db, "lenient", "l").lastStatus).toBe("ok"));
   });
 
   it("API options win over the manifest", async () => {
