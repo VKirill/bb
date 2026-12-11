@@ -7,6 +7,7 @@ import { noopNotifier } from "../../src/notifier.js";
 import { upsertHost } from "../../src/data/hosts.js";
 import { createProject } from "../../src/data/projects.js";
 import { createThread } from "../../src/data/threads.js";
+import { getOwnerUserId } from "../../src/data/users.js";
 import { readVkRequiredSessionPolicy, narrowVkRequiredSessionPolicy, vkRequiredSessionPolicyDigest } from "../../src/data/thread-required-session-policy.js";
 import { writeVkThreadMarker } from "../../src/data/vk-thread-marker.js";
 import { patchThreadPluginMetadata, insertThreadPluginMetadata } from "../../src/data/thread-plugin-metadata.js";
@@ -21,6 +22,7 @@ function setup() {
   const host = upsertHost(db, noopNotifier, { name: "policy", type: "persistent" });
   const { project } = createProject(db, noopNotifier, { name: "policy", source: { type: "local_path", hostId: host.id, path: "/tmp/required-policy" } });
   const spawn = (policy?: VkSessionPolicy, parents: { parentThreadId?: string; sourceThreadId?: string; lifecycleOwnerThreadId?: string } = {}, providerId = "claude-code", vkCompiledMainAgent?: Parameters<typeof createThread>[2]["vkCompiledMainAgent"]) => createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id, providerId, ...parents,
     ...(policy ? { vkRequiredSessionPolicy: { version: 1, policy } } : {}),
     ...(vkCompiledMainAgent ? { vkCompiledMainAgent } : {}),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createProject } from "../../src/data/projects.js";
 import { createThread } from "../../src/data/threads.js";
+import { getOwnerUserId } from "../../src/data/users.js";
 import { upsertHost } from "../../src/data/hosts.js";
 import { vkChildJustToldParent } from "../../src/data/vk-child-told-parent.js";
 import { noopNotifier } from "../../src/notifier.js";
@@ -11,8 +12,9 @@ function setup() {
   const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, { name: "told-host", type: "persistent" });
   const { project } = createProject(db, noopNotifier, { name: "told", source: { type: "local_path", hostId: host.id, path: "/tmp/told" } });
-  const parent = createThread(db, noopNotifier, { projectId: project.id, providerId: "codex" });
-  const child = createThread(db, noopNotifier, { projectId: project.id, providerId: "codex" });
+  const createdByUserId = getOwnerUserId(db);
+  const parent = createThread(db, noopNotifier, { createdByUserId, projectId: project.id, providerId: "codex" });
+  const child = createThread(db, noopNotifier, { createdByUserId, projectId: project.id, providerId: "codex" });
   let seq = 1000;
   const event = (threadId: string, type: string, at: number, data: Record<string, unknown> = {}) =>
     db.insert(events).values({ id: `ev_${seq}`, threadId, scopeKind: "thread" as never, sequence: seq++, type: type as never, data: JSON.stringify(data), createdAt: at }).run();

@@ -111,7 +111,7 @@ async function withVkCallerHeaders(
   return { ...init, headers };
 }
 
-export function cliFetch(
+export async function cliFetch(
   input: RequestInfo | URL,
   init?: CliRequestInit,
 ): Promise<Response> {
@@ -119,38 +119,36 @@ export function cliFetch(
   new Headers(init?.headers).forEach((value, name) => {
     headers.set(name, value);
   });
-  return (async () => {
-    const vkInit = await withVkCallerHeaders(input, { ...init, headers });
-    const vkHeaders = new Headers(vkInit.headers);
-    const url = requestUrl(input);
-    const auth: ServerAuthorization = vkHeaders.has("authorization")
-      ? { kind: "none" }
-      : resolveServerAuthorization(url);
-    if (auth.kind === "local") {
-      vkHeaders.set("authorization", auth.authorization);
-      return fetch(input, { ...vkInit, headers: vkHeaders });
+  const vkInit = await withVkCallerHeaders(input, { ...init, headers });
+  const vkHeaders = new Headers(vkInit.headers);
+  const url = requestUrl(input);
+  const auth: ServerAuthorization = vkHeaders.has("authorization")
+    ? { kind: "none" }
+    : resolveServerAuthorization(url);
+  if (auth.kind === "local") {
+    vkHeaders.set("authorization", auth.authorization);
+    return fetch(input, { ...vkInit, headers: vkHeaders });
+  }
+  if (auth.kind === "none") return fetch(input, { ...vkInit, headers: vkHeaders });
+  const method = requestMethod(input, vkInit);
+  const send = async (forceRenew: boolean): Promise<Response> => {
+    const credential = await freshDeviceCredential(auth, { forceRenew });
+    const signed = new Headers(vkHeaders);
+    for (const [name, value] of Object.entries(
+      await deviceRequestHeaders(credential, method, url),
+    )) {
+      signed.set(name, value);
     }
-    if (auth.kind === "none") return fetch(input, { ...vkInit, headers: vkHeaders });
-    const method = requestMethod(input, vkInit);
-    const send = async (forceRenew: boolean): Promise<Response> => {
-      const credential = await freshDeviceCredential(auth, { forceRenew });
-      const signed = new Headers(vkHeaders);
-      for (const [name, value] of Object.entries(
-        await deviceRequestHeaders(credential, method, url),
-      )) {
-        signed.set(name, value);
-      }
-      return fetch(input, { ...vkInit, headers: signed });
-    };
-    const response = await send(false);
-    if (
-      isReplayableBody(vkInit.body) &&
-      (await isRetryableDeviceFailure(response))
-    ) {
-      return send(true);
-    }
-    return response;
-  })();
+    return fetch(input, { ...vkInit, headers: signed });
+  };
+  const response = await send(false);
+  if (
+    isReplayableBody(vkInit.body) &&
+    (await isRetryableDeviceFailure(response))
+  ) {
+    return send(true);
+  }
+  return response;
 }
 
 function cliSdkFetch(timeoutMs: number | undefined): typeof cliFetch {

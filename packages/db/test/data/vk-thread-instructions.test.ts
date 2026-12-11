@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createProject } from "../../src/data/projects.js";
 import { createThread } from "../../src/data/threads.js";
+import { getOwnerUserId } from "../../src/data/users.js";
 import { upsertHost } from "../../src/data/hosts.js";
 import {
   readVkThreadInstructions,
@@ -15,7 +16,7 @@ function setup() {
   const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, { name: "ti-host", type: "persistent" });
   const { project } = createProject(db, noopNotifier, { name: "ti", source: { type: "local_path", hostId: host.id, path: "/tmp/ti" } });
-  const thread = createThread(db, noopNotifier, { projectId: project.id, providerId: "claude-code" });
+  const thread = createThread(db, noopNotifier, { createdByUserId: getOwnerUserId(db), projectId: project.id, providerId: "claude-code" });
   return { db, threadId: thread.id };
 }
 

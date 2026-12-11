@@ -330,6 +330,7 @@ describe("thread plugin metadata persistence", () => {
   it("rejects reserved compiled-main-agent keys on ordinary insert and patch", () => {
     const { db, project } = setup("reserved-compiled");
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       pluginMetadata: { pluginId: "p", metadata: { role: "pm" } },
@@ -362,6 +363,7 @@ describe("thread plugin metadata persistence", () => {
   it("rejects sourceHash mismatches without committing either required row", () => {
     const { db, project } = setup("compiled-source-hash");
     expect(() => createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "claude-code",
       vkCompiledMainAgent: {
@@ -386,6 +388,7 @@ describe("thread plugin metadata persistence", () => {
       prompt: "You are the Lane Pilot copy lead.",
     };
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "claude-code",
       pluginMetadata: { pluginId: "lane-pilot", metadata: { role: "pm" } },
@@ -419,6 +422,7 @@ describe("thread plugin metadata persistence", () => {
       prompt: "You are the Lane Pilot copy lead.",
     };
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "claude-code",
       vkCompiledMainAgent: profile,
@@ -456,6 +460,7 @@ describe("thread plugin metadata persistence", () => {
       prompt: "You are the Lane Pilot development orchestrator.",
     };
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "claude-code",
       vkCompiledMainAgent: profile,
@@ -480,6 +485,7 @@ describe("thread plugin metadata persistence", () => {
   it("fail-closes a corrupt required compiled snapshot", () => {
     const { db, project } = setup("compiled-corrupt");
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "claude-code",
     });

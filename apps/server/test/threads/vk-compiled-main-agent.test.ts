@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { encodeClientTurnRequestIdNumber } from "@bb/domain";
 import {
+  getOwnerUserId,
   insertVkCompiledMainAgentSnapshot,
   insertVkRequiredSessionPolicy,
   readVkRequiredSessionPolicy,
@@ -119,6 +120,7 @@ describe("compiled main agent create path", () => {
       });
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.deps.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -153,6 +155,7 @@ describe("compiled main agent create path", () => {
       });
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.deps.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -170,6 +173,7 @@ describe("compiled main agent create path", () => {
       ).rejects.toBeInstanceOf(ApiError);
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.deps.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -198,6 +202,7 @@ describe("compiled main agent create path", () => {
         path: "/tmp/vk-compiled-legacy",
       });
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.deps.db),
         environment: {
           type: "host",
           hostId: host.id,
